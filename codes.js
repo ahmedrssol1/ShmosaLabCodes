@@ -11,7 +11,7 @@
 //      decoRaw(path, payload, plain) (whole answer; only in newer builds), onu(path, body), http(method, url, headers, body), time(seconds), log, sleep, secret, md5,
 //      keep(name, value), kept(name) (remembered on the phone for this router; only in newer builds),
 //      sha256, aesEncrypt(key, iv, text), aesDecrypt(key, iv, base64), progress.
-var CODES_VERSION = '63';
+var CODES_VERSION = '64';
 // Raised together with Codes.BUILD when the screens change, so an older app says that it needs a new build.
 var LAB_BUILD = 10;
 
@@ -407,17 +407,18 @@ function TendaMaster(env) {
 }
 
 // The AC8: its sign-in page looks like the AC6's, but it refuses the AC6's ways. How the password is written is read
-// from the router's own login.js and sent once; when that is not clear nothing is sent and the script goes to the report.
+// from the router's own scripts and sent once: md5(encode(password) + random), where goform/getstok gives the random part
+// and encode is base64. When that is not what its scripts say, nothing is sent and they go to the report.
 function TendaAc8(env) {
-  var base = 'http://' + env.host, self = { home: '' };
+  var base = 'http://' + env.host, self = { home: '' }, root = '';
   // It says of some answers that they are compressed when they are not; those are asked for again without compression.
   function get(path) {
     var h = { 'Referer': base + '/index.html', 'X-Requested-With': 'XMLHttpRequest' };
     function once() {
-      try { return Lab.http('GET', base + path, h); } catch (e) {
+      try { return Lab.http('GET', base + root + path, h); } catch (e) {
         if (!/ID1ID2|gzip/i.test(String(e.message))) throw e;
         h['Accept-Encoding'] = 'identity';
-        return Lab.http('GET', base + path, h);
+        return Lab.http('GET', base + root + path, h);
       }
     }
     try { return once(); } catch (e) { Lab.sleep(3000); return once(); }
@@ -445,28 +446,53 @@ function TendaAc8(env) {
     var page = get('/login.html').body || '', src = (/src\s*=\s*["']\.?\/?(js\/login\.js[^"']*)/.exec(page) || [])[1];
     if (!src) return 'لم تظهر صفحة الدخول المعروفة لهذا الراوتر، فلم أرسل كلمة المرور.';
     var code = get('/' + src).body || '';
-    var makers = (code.match(/\b(?:\w*md5|\w*sha\d*|\w*base64\w*|b64\w*|\w*aes\w*|\w*rsa\w*|\w*encrypt\w*)\b(?=\s*[(,)])/gi) || []).filter(function (x, i, a) { return a.indexOf(x) === i; });
-    var to = (/["'](\/?login\/Auth)["']/.exec(code) || [])[1], field = (/\b(user_?name|user|account)\b["']?\s*[:=]/i.exec(code) || [])[1] || '';
-    var box = (page.match(/<input\b[^>]*>/gi) || []).filter(function (x) { return /user/i.test(x); })[0] || '';
-    var user = (/\buser_?name["']?\s*[:=]\s*["']?(\w+)(?=["'&])/i.exec(code) || [])[1] || (/\bvalue\s*=\s*["']([^"']+)["']/i.exec(box) || [])[1] || env.user || 'admin';
-    Lab.log('AC8 sign-in: the word is made by ' + (makers.join(', ') || 'nothing seen') + ', name field ' + (field || 'none') + ', sent to ' + to);
-    function script() { tell('AC8 LOGIN PAGE', (page.match(/<body[\s\S]*/i) || [''])[0].slice(0, 2500)); tell('AC8 LOGIN SCRIPT', code); }
-    if (makers.length !== 1 || !/^(hex_)?md5$/i.test(makers[0]) || !to || !/passw/i.test(code)) {
+    var action = (/<form\b[^>]*\baction\s*=\s*["']([^"']+)["']/i.exec(page) || [])[1] || '';
+    function script(more) { tell('AC8 LOGIN PAGE', (page.match(/<body[\s\S]*/i) || [''])[0].slice(0, 2500)); tell('AC8 LOGIN SCRIPT', code); if (more) tell('AC8 LOGIN ENCODE', more); }
+    if (!/^\/?login\/Auth$/.test(action) || !/goform\/getstok/.test(code) || !/hex_md5\(\s*encode\(\s*\$\([^)]*\)\.val\(\)\s*\)\s*\+\s*\w+\.random\s*\)/.test(code) || !/new\s+Encode\b/.test(code)) {
       script();
       return 'لم أعرف كيف تكتب صفحة الراوتر كلمة المرور، فلم أرسلها. أرسل تقرير هذه المحاولة، ففيه الطريقة كاملة.';
     }
-    var word = Lab.md5(env.password), a = null, lost = '';
+    // What "encode" does is in one of the libraries of its sign-in page.
+    var part = '', chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/', whole = '';
+    (page.match(/src\s*=\s*["']\.?\/?js\/libs\/[^"']+/gi) || []).concat(page.match(/src\s*=\s*["']\.?\/?lang\/[^"']+/gi) || []).map(function (x) { return x.replace(/^src\s*=\s*["']\.?\/?/i, ''); }).sort(function (x) { return /common/.test(x) ? -1 : 0; }).forEach(function (x) {
+      if (part || /respond|shiv|md5|\/j\.js/.test(x)) return;
+      var lib = get('/' + x).body || '', at = lib.search(/function\s+Encode\b|\bEncode\s*=\s*function/);
+      Lab.sleep(150);
+      if (at >= 0) { whole = lib;
+        // Its body alone, up to the brace that closes it.
+        var end = lib.indexOf('{', at), deep = 0;
+        for (; end >= 0 && end < lib.length; end++) { if (lib.charAt(end) === '{') deep++; else if (lib.charAt(end) === '}' && --deep === 0) break; }
+        part = lib.slice(at, Math.min(end + 1, at + 6000)); Lab.log('AC8 encode is in ' + x.replace(/\?.*/, '')); }
+    });
+    var plain64 = !!part && !/md5|sha\d|aes/i.test(part) && (part.indexOf(chars) >= 0 || (/base64|b64/i.test(part) && whole.indexOf(chars) >= 0));
+    var hash = !!part && !/base64|b64|sha\d|aes/i.test(part) && /return\s+hex_md5\(\s*\w+\s*\)/.test(part);
+    if (!plain64 && !hash) {
+      script(part || 'not found');
+      return 'لم تتضح طريقة ترميز كلمة المرور في ملفات الراوتر، فلم أرسلها. أرسل تقرير هذه المحاولة، ففيه الطريقة كاملة.';
+    }
+    var stok = null;
+    try { stok = JSON.parse(get('/goform/getstok').body); } catch (e) { }
+    if (!stok || stok.random === undefined || stok.random === null || stok.random === '') { script(part); return 'لم يعطِ الراوتر الرقم العشوائي للدخول، فلم أرسل كلمة المرور. جرّب بعد دقيقة، ثم أرسل التقرير.'; }
+    var first = hash ? Lab.md5(env.password) : btoa(unescape(encodeURIComponent(env.password))), word = Lab.md5(first + String(stok.random)), a = null, lost = '';
+    Lab.secret(first);
     Lab.secret(word);
     try {
-      a = Lab.http('POST', base + (to.charAt(0) === '/' ? to : '/' + to), { 'Referer': base + '/login.html', 'Origin': base, 'X-Requested-With': 'XMLHttpRequest', 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' },
-        (field ? field + '=' + encodeURIComponent(user) + '&' : '') + 'password=' + encodeURIComponent(word));
+      a = Lab.http('POST', base + '/login/Auth', { 'Referer': base + '/login.html', 'Origin': base, 'Content-Type': 'application/x-www-form-urlencoded' }, 'password=' + encodeURIComponent(word));
     } catch (e) { lost = String(e.message).slice(0, 100); }
     var where = a ? String((a.headers || {}).location || '') : '';
+    // The session can be a part of the address of every page.
+    var session = /^(?:https?:\/\/[^\/]+)?(\/[^?]*stok=[^\/?]+)\//.exec(where);
+    if (session) { root = session[1]; Lab.secret(root); Lab.secret(root.replace(/^.*stok=/, '')); }
     Lab.log('AC8 sign-in answer ' + (a ? a.code + ' ' + where + ' ' + String(a.body || '').replace(/\s+/g, ' ').slice(0, 80) : lost));
-    if (lost && !/ID1ID2|gzip/i.test(lost)) { script(); return 'قطع الراوتر الاتصال عند الدخول (' + lost + '). لا تكرر المحاولة. إذا لم تفتح صفحته، فأطفئه وشغّله، ثم أرسل التقرير.'; }
-    if (inside()) { Lab.log('AC8 signed in, home ' + self.home); return ''; }
-    script();
+    if (lost && !/ID1ID2|gzip/i.test(lost)) { script(part); return 'قطع الراوتر الاتصال عند الدخول (' + lost + '). لا تكرر المحاولة. إذا لم تفتح صفحته، فأطفئه وشغّله، ثم أرسل التقرير.'; }
     var number = (/login\.html\?(\w+)/.exec(where) || [])[1];
+    if (!number && inside()) { Lab.log('AC8 signed in, home ' + self.home); return ''; }
+    // The meaning of the number is in its login.js.
+    if (number === '10') script(part);
+    if (number === '10') return 'الراوتر أقفل الدخول بعد 5 محاولات خاطئة. انتظر 4 دقائق دون أي محاولة، ثم اضغط «فحص سريع» مرة واحدة. إذا تكرر ذلك، فأرسل التقرير.';
+    if (/^1[1-4]$/.test(number || '')) { script(part); return 'لم يقبل الراوتر كلمة المرور. بقيت ' + (Number(number) - 10) + ' محاولات قبل أن يقفل الدخول 3 دقائق. جرّبها من صفحة الراوتر، فإن فتحت هناك فأرسل التقرير.'; }
+    if (number === '2' || number === '3') return 'يوجد 4 أشخاص داخلون إلى صفحة الراوتر الآن، وهذا حدّه الأعلى. انتظر خمس دقائق ثم جرّب.';
+    script(part);
     return 'لم يقبل الراوتر الدخول' + (number ? ' (رد الراوتر ' + number + ')' : '') + '. لا تكرر المحاولة، وأرسل التقرير، ففيه الطريقة كاملة.';
   };
   // The scripts of its home page and then of the pages its menu names, a few and slowly.
