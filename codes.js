@@ -11,7 +11,7 @@
 //      decoRaw(path, payload, plain) (whole answer; only in newer builds), onu(path, body), http(method, url, headers, body), time(seconds), log, sleep, secret, md5,
 //      keep(name, value), kept(name) (remembered on the phone for this router; only in newer builds),
 //      sha256, aesEncrypt(key, iv, text), aesDecrypt(key, iv, base64), progress.
-var CODES_VERSION = '47';
+var CODES_VERSION = '48';
 // Raised together with Codes.BUILD when the screens change, so an older app says that it needs a new build.
 var LAB_BUILD = 9;
 
@@ -455,7 +455,7 @@ function serverLink(env) {
   }
   function isOn(v) { return v === true || v === 1 || v === 'on' || v === '1'; }
   function site(url) { return str(url).replace(/^([a-z]+:\/\/)(?:[^@\/]*@)?([^\/?#]+).*$/i, '$1$2'); }
-  if (!raw || flag(raw[f.on], true) === null || raw[f.url] === undefined || flag(raw[f.inform], true) === null || raw[f.every] === undefined) {
+  if (!raw || flag(raw[f.on], true) === null || raw[f.url] === undefined || flag(raw[f.inform], true) === null) {
     if (raw) Lab.log('SERVER fields ' + Object.keys(raw).join(' ') + ' | on ' + raw[f.on] + ' inform ' + raw[f.inform] + ' every ' + raw[f.every]);
     return no('لم أجد إعداد TR-069 كما أعرفه في هذا الراوتر، ولم يتغير شيء.' + (acs && acs.why ? ' رد الراوتر: ' + acs.why : ''));
   }
@@ -468,6 +468,8 @@ function serverLink(env) {
     // Only what the lab wrote is taken back.
     if (!old || (raw[f.url] !== old.wrote && raw[f.url] !== mine)) return no('هذا الراوتر غير مربوط من هذا الهاتف، فلم يتغير شيء.' + (raw[f.url] ? ' السيرفر المسجّل: ' + site(raw[f.url]) : ''));
     KEYS.forEach(function (k) { next[k] = old.before[k] === undefined ? '' : old.before[k]; });
+    // The interval was not shown before the link, so there is no old one to write.
+    if (old.before[f.every] === undefined) delete next[f.every];
   } else {
     next[f.on] = flag(raw[f.on], true); next[f.url] = mine; next[f.user] = acs.code(str(to.user)); next[f.pass] = acs.code(str(to.password));
     next[f.inform] = flag(raw[f.inform], true); next[f.every] = typeof raw[f.every] === 'number' ? 300 : '300';
@@ -478,7 +480,9 @@ function serverLink(env) {
   }
   // A router may leave its password out of the answer; that alone is not a refusal.
   function unseen(s) { return str(next[f.pass]) !== '' && (str(s[f.pass]) === '' || /^\*+$/.test(str(s[f.pass]))); }
-  function wrong(s) { return KEYS.filter(function (k) { return str(s[k]) !== str(next[k]) && !(k === f.pass && unseen(s)); }); }
+  // A Deco M4R leaves the interval out while its periodic report is off.
+  function noTime(s) { return next[f.every] !== undefined && s[f.every] === undefined; }
+  function wrong(s) { return KEYS.filter(function (k) { return k in next && str(s[k]) !== str(next[k]) && !(k === f.pass && unseen(s)) && !(k === f.every && noTime(s)); }); }
   var now = raw, was = raw[f.url], already = !wrong(raw).length && !unseen(raw), said = [];
   for (var i = 0; !already && i < acs.writes.length && (i === 0 || wrong(now).length); i++) {
     var answer = '';
@@ -497,11 +501,13 @@ function serverLink(env) {
     // Some routers take no empty address; switched off, it reaches no one.
     if (bad.length && !(!isOn(next[f.on]) && !isOn(now[f.on]))) return no('لم يقبل الراوتر إرجاع الإعداد القديم (' + said.join('، ') + '). المسجّل الآن: ' + (now[f.url] ? site(now[f.url]) : 'لا يوجد سيرفر'));
     Lab.keep('acs', null);
-    return { ok: true, value: 'أُلغي الربط' + (bad.length ? '، وتوقف TR-069. بقي في الراوتر من الإعداد السابق: ' + bad.join('، ') : '، وعاد الإعداد القديم' + (now[f.url] ? ': ' + site(now[f.url]) : ': بلا سيرفر')) + '. قرأت ذلك من الراوتر.' };
+    return { ok: true, value: 'أُلغي الربط' + (bad.length ? '، وتوقف TR-069. بقي في الراوتر من الإعداد السابق: ' + bad.join('، ') : '، وعاد الإعداد القديم' + (now[f.url] ? ': ' + site(now[f.url]) : ': بلا سيرفر')) + '. قرأت ذلك من الراوتر.' +
+      (old.before[f.user] && (!old.before[f.pass] || /^\*+$/.test(str(old.before[f.pass]))) ? '\nلم يكن الراوتر يعرض باسورد السيرفر القديم، فلم يرجع.' : '') };
   }
   if (bad.length) return no('لم يقبل الراوتر الإعداد كاملاً (' + said.join('، ') + '). المسجّل الآن: ' + (now[f.url] ? site(now[f.url]) : 'لا يوجد سيرفر') + '. الخانات المختلفة: ' + bad.join('، '));
-  return { ok: true, value: 'تم الربط ✓ السيرفر: ' + site(now[f.url]) + '، ويرسل كل 5 دقائق. قرأت ذلك من الراوتر' + (already ? '، وكان كذلك قبل المحاولة.' : ' بعد الحفظ.') +
+  return { ok: true, value: 'تم الربط ✓ السيرفر: ' + site(now[f.url]) + (noTime(now) ? '. ' : '، ويرسل كل 5 دقائق. ') + 'قرأت ذلك من الراوتر' + (already ? '، وكان كذلك قبل المحاولة.' : ' بعد الحفظ.') +
     (unseen(now) ? '\nلا يعرض الراوتر الباسورد، فلم أتأكد منه.' : '') +
+    (noTime(now) ? '\nلا يعرض الراوتر كل كم يرسل، فلم أتأكد أنها 5 دقائق.' : '') +
     (!already && was && was !== now[f.url] ? '\nمُسح السيرفر السابق: ' + site(was) + '، وهو محفوظ لـ«إلغاء الربط».' : '') };
 }
 
