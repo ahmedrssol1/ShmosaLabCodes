@@ -11,7 +11,7 @@
 //      decoRaw(path, payload, plain) (whole answer; only in newer builds), onu(path, body), http(method, url, headers, body), time(seconds), log, sleep, secret, md5,
 //      keep(name, value), kept(name) (remembered on the phone for this router; only in newer builds),
 //      sha256, aesEncrypt(key, iv, text), aesDecrypt(key, iv, base64), progress.
-var CODES_VERSION = '57';
+var CODES_VERSION = '58';
 // Raised together with Codes.BUILD when the screens change, so an older app says that it needs a new build.
 var LAB_BUILD = 10;
 
@@ -308,18 +308,28 @@ function TpCgi(env) {
     return '';
   };
   self.names = function () { return names; };
-  // Changes, as its pages send them: [act, object, ['name=value', …]] each. 0 is the router's "done"; sent once.
+  // Its pages write a variable such as ACT_OP_REBOOT; what is sent is that variable's text in the router's own files.
+  function id(object) { var known = new RegExp('\\b' + object + '\\s*[=:]\\s*["\']([\\w\\/]+)').exec(names); return known ? known[1] : ''; }
+  self.id = function (object) {
+    if (!id(object)) names += ' ' + self.get('/js/lib.js');
+    return id(object);
+  };
+  // The MAC address of the phone itself, as the router's own pages ask for it.
+  self.me = function () {
+    var a = Lab.http('POST', base + '/cgi?8', { 'Referer': base + '/', 'Origin': base, 'Cookie': cookie, 'Content-Type': 'text/plain' }, '[/cgi/info#' + NONE + '#' + NONE + ']0,0\r\n');
+    return ((/clientMac\s*=\s*["']([0-9A-Fa-f:-]{17})/.exec(a.body || '') || [])[1] || '').toUpperCase().replace(/-/g, ':');
+  };
+  // Changes, as its pages send them: [act, object, ['name=value', …], its place] each. 0 is the router's "done"; sent once.
   self.send = function (orders) {
     var a = Lab.http('POST', base + '/cgi?' + orders.map(function (x) { return x[0]; }).join('&'), { 'Referer': base + '/', 'Origin': base, 'Cookie': cookie, 'Content-Type': 'text/plain' },
-      orders.map(function (x, i) { return '[' + x[1] + '#' + NONE + '#' + NONE + ']' + i + ',' + x[2].length + '\r\n' + x[2].map(function (f) { return f + '\r\n'; }).join(''); }).join(''));
+      orders.map(function (x, i) { return '[' + (id(x[1]) || x[1]) + '#' + (x[3] || NONE) + '#' + NONE + ']' + i + ',' + x[2].length + '\r\n' + x[2].map(function (f) { return f + '\r\n'; }).join(''); }).join(''));
     var m = /\[error\](-?\d+)/.exec(a.body || '');
     return a.code === 200 && m ? Number(m[1]) : a.code + ' ' + String(a.body || '').replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 60);
   };
   // act: 1 get, 5 list, 6 list below a parent. Reads only; a name the router does not know gives null.
   self.ask = function (act, object, fields, parent) {
-    var known = new RegExp('\\b' + object + '\\s*[=:]\\s*["\']?([\\w\\/]+)').exec(names), id = known ? known[1] : object;
     var a = Lab.http('POST', base + '/cgi?' + act, { 'Referer': base + '/', 'Origin': base, 'Cookie': cookie, 'Content-Type': 'text/plain' },
-      '[' + id + '#' + NONE + '#' + (parent || NONE) + ']0,' + fields.length + '\r\n' + fields.join('\r\n') + '\r\n');
+      '[' + (id(object) || object) + '#' + NONE + '#' + (parent || NONE) + ']0,' + fields.length + '\r\n' + fields.join('\r\n') + '\r\n');
     var rows = [], error = null, one = null;
     String(a.body || '').split(/\r?\n/).forEach(function (l) {
       var m = /^\[([^\]]*)\](-?\d*)/.exec(l), n = l.indexOf('=');
@@ -938,11 +948,13 @@ var CODES = [
         Lab.log('WR845N restart page: ' + code.slice(Math.max(0, at - 600), at + 1800));
         return no('لم أجد أمر إعادة التشغيل في صفحة الراوتر، فلم يُرسل شيء. أرسل تقرير هذه المحاولة.');
       }
+      var real = t.id(name);
+      if (!real) return no('لم أجد الاسم الداخلي لأمر إعادة التشغيل (' + name + ') في ملفات الراوتر، فلم يُرسل شيء.');
       Lab.progress('يرسل أمر إعادة التشغيل');
       // Sent once and never repeated: without an answer it may still have arrived.
       var said, lost = false, down = false;
       try { said = t.send([[7, name, []]]); } catch (e) { said = String(e.message).slice(0, 80); lost = true; }
-      Lab.log('WR845N ' + name + ' -> ' + said);
+      Lab.log('WR845N ' + name + ' = ' + real + ' -> ' + said);
       if (!lost && said !== 0) return no('لم يقبل الراوتر أمر إعادة التشغيل (' + said + ').');
       for (var i = 0; i < 10 && !down; i++) {
         Lab.sleep(2000);
@@ -950,6 +962,126 @@ var CODES = [
       }
       if (lost && !down) return no('انقطع الاتصال عند الإرسال، والراوتر ما زال يعمل. لم يُعَد تشغيله (' + said + ').');
       return { ok: true, value: 'قبل الراوتر إعادة التشغيل' + (down ? '، وانقطع فعلاً.' : '، ولم ينقطع خلال 20 ثانية.') + ' انتظر دقيقتين حتى يعود.' };
+    }
+  },
+  {
+    // Its own Access Control (fwRules.htm): a LAN host with the device's MAC and a rule that denies it, which stops its
+    // internet and leaves the Wi-Fi alone. Both carry a name of ours, and only those are ever changed or deleted.
+    // The values that were not in the user's report are read from the router's own pages, or nothing is written.
+    id: 'wr845n-block', step: 'الحظر', kind: 'router', devices: /wr845n/i, change: true,
+    list: function (env) { return this.run(env, true); },
+    run: function (env, listOnly) {
+      var MAC = /^([0-9A-F]{2}:){5}[0-9A-F]{2}$/, KEPT = ' لم يتغير شيء.', KEY = 'wr845n-firewall-was';
+      function no(text) { return { ok: false, text: text }; }
+      function norm(m) { return String(m || '').toUpperCase().replace(/-/g, ':'); }
+      function label(m) { return 'L' + m.replace(/:/g, ''); }
+      var t = TpCgi(env), why = t.login();
+      if (why) return no(why + KEPT);
+      Lab.progress('يقرأ الأجهزة والقواعد');
+      var edit = t.get('/main/fwRulesEdit.htm'), code = t.script(edit), field = (/fwAttrs\.(\w*[nN]ame)\s*=\s*\$\.id\(/.exec(code) || [])[1];
+      if (!field) {
+        Lab.log('WR845N rule page: ' + code.slice(-3900));
+        return no('لم يظهر اسم خانة القاعدة في صفحة الراوتر، فلم أكتب شيئاً. أرسل تقرير هذه المحاولة.');
+      }
+      function read() {
+        var f = (t.ask(1, 'FIREWALL', ['enable', 'defaultAction']) || [])[0], h = t.ask(5, 'INTERNAL_HOST', ['entryName', 'isParentCtrl', 'type', 'mac']);
+        var rules = t.ask(5, 'RULE', [field, 'isParentCtrl', 'internalHostRef', 'externalHostRef', 'scheduleRef', 'action', 'enable', 'direction', 'protocol']);
+        if (!f || !/^[01]$/.test(f.enable || '') || !/^[01]$/.test(f.defaultAction || '') || !h || !rules) return null;
+        return { on: f.enable === '1', deny: f.defaultAction === '1', hosts: h, rules: rules.filter(function (x) { return x.isParentCtrl !== '1'; }) };
+      }
+      function host(s, m) { return s.hosts.filter(function (x) { return x.entryName === label(m); })[0]; }
+      function rule(s, m) { return s.rules.filter(function (x) { return x[field] === label(m); })[0]; }
+      function held(s, m) {
+        var h = host(s, m), r = rule(s, m);
+        return !!(s.on && h && norm(h.mac) === m && r && r.enable === '1' && r.action === '1' && r.internalHostRef === label(m) && !r.externalHostRef && !r.scheduleRef);
+      }
+      function mine(x) { return /^L[0-9A-F]{12}$/.test(x[field] || ''); }
+      var now = read(), all = t.ask(5, 'LAN_HOST_ENTRY', ['IPAddress', 'MACAddress', 'hostName']);
+      if (!now || !all) return no('لم أستطع قراءة الأجهزة أو قواعد «التحكم بالوصول» من الراوتر.' + KEPT);
+      var me = t.me(), devices = all.map(function (x) { return { name: x.hostName && x.hostName !== 'Unknown' ? x.hostName : norm(x.MACAddress), ip: x.IPAddress || '', mac: norm(x.MACAddress) }; }).filter(function (x) { return MAC.test(x.mac); });
+      now.rules.filter(mine).forEach(function (x) {
+        var m = x[field].slice(1).match(/../g).join(':');
+        if (!devices.some(function (d) { return d.mac === m; })) devices.push({ name: m, ip: '', mac: m });
+      });
+      if (!MAC.test(me)) return no('لم أعرف أي جهاز هو هاتفك، فلم أكمل.' + KEPT);
+      if (listOnly) return devices.filter(function (x) { return x.mac !== me; }).map(function (x) { x.blocked = held(now, x.mac); return x; });
+
+      var mac = norm(env.mac), block = env.want === 'block', one = devices.filter(function (x) { return x.mac === mac; })[0] || { name: mac };
+      if (!MAC.test(mac) || !/^(block|unblock)$/.test(env.want || '')) return no('اختر جهازاً من زر «الحظر».' + KEPT);
+      // Removes only what carries our name for this device: the rule first, as it uses the host.
+      function remove(s) {
+        var r = rule(s, mac), h = host(s, mac), said = 0;
+        if (r) said = t.send([[4, 'RULE', [], r.stack]]);
+        if (h && said === 0) said = t.send([[4, 'INTERNAL_HOST', [], h.stack]]);
+        return said;
+      }
+      function back(text) {
+        var s = read(), said = s ? remove(s) : 'no answer';
+        // Access Control goes back to what it was when this try switched it on.
+        var was = Lab.kept(KEY);
+        if (s && was && !s.rules.some(function (x) { return x.enable === '1' && x[field] !== label(mac); })) { t.send([[2, 'FIREWALL', ['enable=0', 'defaultAction=' + was]]]); Lab.keep(KEY, null); }
+        s = read();
+        Lab.log('WR845N BLOCK taken back: ' + said);
+        return no(text + (s && !rule(s, mac) && !host(s, mac) ? ' حذفت ما أضفته، ولم يُحظر شيء.' : ' لم أتأكد من حذف ما أضفته: افتح صفحة الراوتر، Access Control، واحذف «' + label(mac) + '».'));
+      }
+
+      if (!block) {
+        if (!rule(now, mac) && !host(now, mac)) return { ok: true, value: one.name + ' غير محظور أصلاً.' };
+        Lab.progress('يلغي الحظر');
+        var gone = remove(now), was = Lab.kept(KEY);
+        now = read();
+        if (!now) return no('أُرسل الأمر (' + gone + ')، ولم أستطع القراءة بعده. افتح «الحظر» بعد دقيقة لترى الحالة.');
+        if (rule(now, mac)) return no('لم يحذف الراوتر قاعدة الحظر (' + gone + ')، والجهاز ما زال محظوراً.');
+        if (was && !now.rules.some(function (x) { return x.enable === '1'; })) { t.send([[2, 'FIREWALL', ['enable=0', 'defaultAction=' + was]]]); Lab.keep(KEY, null); }
+        return { ok: true, value: 'أُلغي حظر ' + one.name + '، وقرأت ذلك من الراوتر بعد الحذف. جرّب عليه الإنترنت.' };
+      }
+
+      if (mac === me) return no('هذا هاتفك.' + KEPT);
+      if (held(now, mac)) return { ok: true, value: one.name + ' محظور أصلاً.' };
+      if (now.on && now.deny) return no('«التحكم بالوصول» في الراوتر مضبوط على منع الجميع إلا المسموح لهم، فلا يعمل هذا الحظر معه.' + KEPT);
+      if (!now.on && now.rules.some(function (x) { return x.enable === '1' && !mine(x); })) return no('في الراوتر قواعد أخرى متوقفة الآن، وتشغيل «التحكم بالوصول» يشغّلها معها. راجعها في صفحة الراوتر أولاً.' + KEPT);
+      if (rule(now, mac) || host(now, mac)) return back('وجدت حظراً ناقصاً لهذا الجهاز من محاولة سابقة. أعد الحظر الآن.');
+
+      // The numbers behind the page's own choices: "OUT", "ALL" and "MAC address".
+      function option(html, select, word) {
+        var box = new RegExp('<select\\b[^>]*\\bid\\s*=\\s*["\']' + select + '["\'][\\s\\S]*?<\\/select>', 'i').exec(html), hit = null, n = 0;
+        ((box ? box[0] : '').match(/<option\b[^>]*>[^<]*/gi) || []).forEach(function (o) {
+          var v = /\bvalue\s*=\s*["']?(\d+)/i.exec(o);
+          if (v && word.test(o.replace(/<option|\bvalue\s*=\s*["']?\d+["']?/gi, ' '))) { hit = v[1]; n++; }
+        });
+        return n === 1 ? hit : null;
+      }
+      var lan = t.get('/main/fwLanEdit.htm'), lanCode = t.script(lan), rulesCode = t.script(t.get('/main/fwRules.htm'));
+      var out = option(edit, 'direction', /\bout\b|T_out/i), proto = option(edit, 'protocol', /\ball\b|T_all\b/i);
+      var kinds = now.hosts.filter(function (x) { return x.isParentCtrl === '1'; }).map(function (x) { return x.type; }).filter(function (x, i, a) { return /^\d+$/.test(x || '') && a.indexOf(x) === i; });
+      var chosen = ((lan.match(/<option\b[^>]*>[^<]*/gi) || [])).filter(function (o) { return /mac/i.test(o); }).map(function (o) { return (/\bvalue\s*=\s*["']?(\d+)/i.exec(o) || [])[1]; }).filter(Boolean);
+      var kind = kinds.length === 1 ? kinds[0] : chosen.length === 1 ? chosen[0] : null;
+      if (kinds.length === 1 && chosen.length === 1 && kinds[0] !== chosen[0]) kind = null;
+      Lab.log('WR845N BLOCK name field ' + field + ', out ' + out + ', all ' + proto + ', MAC type ' + kinds.join('/') + ' ' + chosen.join('/') + ', firewall ' + now.on + ' ' + now.deny + ', rules ' + now.rules.length);
+      if (out === null || proto === null || kind === null) {
+        Lab.log('WR845N selects: ' + ((edit + lan).match(/<select\b[\s\S]*?<\/select>/gi) || []).join(' ').replace(/\s+/g, ' ').slice(0, 3000));
+        Lab.log('WR845N LAN page: ' + lanCode.slice(-3500));
+        Lab.log('WR845N rule page: ' + code.slice(0, 3500));
+        Lab.log('WR845N rules list: ' + (rulesCode.match(/.{0,200}direction.{0,300}/) || [''])[0]);
+        return no('لم تتضح كل قيم القاعدة في صفحة الراوتر، فلم أكتب شيئاً. أرسل تقرير هذه المحاولة.');
+      }
+
+      Lab.progress('يحظر ' + one.name);
+      var name = label(mac), said = t.send([[3, 'INTERNAL_HOST', ['type=' + kind, 'entryName=' + name, 'mac=' + mac]]]);
+      now = read();
+      if (!now || !host(now, mac) || norm(host(now, mac).mac) !== mac) return back('لم يقبل الراوتر إضافة الجهاز (' + said + ').');
+      said = t.send([[3, 'RULE', [field + '=' + name, 'internalHostRef=' + name, 'externalHostRef=', 'scheduleRef=', 'action=1', 'enable=1', 'direction=' + out, 'protocol=' + proto]]]);
+      now = read();
+      if (!now || !rule(now, mac)) return back('لم يقبل الراوتر قاعدة الحظر (' + said + ').');
+      if (!now.on) {
+        Lab.keep(KEY, now.deny ? '1' : '0');
+        // Everyone else stays allowed; only then is Access Control switched on.
+        said = t.send([[2, 'FIREWALL', ['enable=1', 'defaultAction=0']]]);
+        now = read();
+      }
+      Lab.log('WR845N BLOCK after ' + said + ': ' + JSON.stringify(now && { on: now.on, deny: now.deny, rule: rule(now, mac), host: host(now, mac) }));
+      if (!now || now.deny || !held(now, mac)) return back('لم يؤكد الراوتر الحظر (' + said + ').');
+      return { ok: true, value: 'حُظر ' + one.name + '، وقرأت القاعدة من الراوتر بعد الحفظ. جرّب على ذلك الجهاز: هل انقطع الإنترنت؟ وهل بقي متصلاً بالواي فاي؟' };
     }
   },
   {
