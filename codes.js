@@ -11,7 +11,7 @@
 //      decoRaw(path, payload, plain) (whole answer; only in newer builds), onu(path, body), http(method, url, headers, body), time(seconds), log, sleep, secret, md5,
 //      keep(name, value), kept(name) (remembered on the phone for this router; only in newer builds),
 //      sha256, aesEncrypt(key, iv, text), aesDecrypt(key, iv, base64), progress.
-var CODES_VERSION = '53';
+var CODES_VERSION = '54';
 // Raised together with Codes.BUILD when the screens change, so an older app says that it needs a new build.
 var LAB_BUILD = 10;
 
@@ -323,7 +323,7 @@ function OldTenda(env) {
       if (one) all['/js/' + x + '.js'] = one;
       Lab.sleep(150);
     });
-    if (Object.keys(all).length > 2) { Lab.log('OLD TENDA files ' + Object.keys(all).join(' ')); return all; }
+    if (Object.keys(all).length >= Math.min(3, (only || [1, 2, 3]).length)) { Lab.log('OLD TENDA files ' + Object.keys(all).join(' ')); return all; }
     // Another of the older models: its pages are searched, slowly and not many.
     all = {};
     var wait = ['/index.html', '/main.html'], known = {}, n = 0;
@@ -1002,9 +1002,10 @@ var CODES = [
       if (!old.enter()) return { ok: false, text: old.refused + ' لم يتغير شيء.' };
       old.about();
       // The state that the writing codes will read back.
+      var ac6 = /ac6\b/i.test(env.device || '');
       ['getSysTools?modules=remoteWeb,softWare,hasNewSoftVersion', 'getQos?modules=onlineList,blackList', 'getNAT?modules=macFilter'].forEach(function (x) { old.json('/goform/' + x); Lab.sleep(150); });
       Lab.progress('يقرأ ملفات الأوامر');
-      var pages = old.pages(['net-control', 'system', 'index', 'advanced']), found = [], missing = [], tail = [];
+      var pages = old.pages(ac6 ? ['net-control'] : ['net-control', 'system', 'index', 'advanced']), found = [], missing = [], tail = [];
       // The parts of a script around some words, joined where they touch.
       function near(step, name, words, before, after, most) {
         var code = pages['/js/' + name + '.js'] || '', re = new RegExp(words, 'g'), m, spans = [];
@@ -1021,12 +1022,16 @@ var CODES = [
         var text = spans.map(function (x) { return code.slice(x[0], x[1]); }).join(' ~~ ').replace(/\s+/g, ' ').slice(0, most);
         for (var i = 0; i < text.length; i += 3500) tail.push('ORDER ' + step + ' [' + name + ' ' + code.length + '] ' + text.slice(i, i + 3500));
       }
-      near('الحظر', 'net-control', 'getOnlineListData\\(\\)\\{', 0, 1300, 1300);
-      near('الحظر', 'net-control', 'blackList|[bB]lackDevice|icon-toggle|switch-(?:on|off)', 150, 350, 4200);
-      near('الإدارة عن بعد', 'system', 'moduleName="remoteWeb"', 60, 2600, 2660);
-      near('التحديث', 'system', 'hasNewSoftVersion|onineUpgradeLogic|getNewSoftVersion', 200, 350, 2600);
-      near('التحديث', 'index', 'getNewSoftVersionTimer=setInterval|sysmanage_get_NewSoftVersion', 250, 500, 1800);
-      near('الحظر (صفحة MAC)', 'advanced', 'moduleName="macFilter"', 0, 2400, 2400);
+      // The AC6's other orders are known already (its codes are below).
+      if (!ac6) {
+        near('الإدارة عن بعد', 'system', 'moduleName="remoteWeb"', 60, 2600, 2660);
+        near('التحديث', 'system', 'hasNewSoftVersion|onineUpgradeLogic|getNewSoftVersion', 200, 350, 2600);
+        near('التحديث', 'index', 'getNewSoftVersionTimer=setInterval|sysmanage_get_NewSoftVersion', 250, 500, 1800);
+        near('الحظر (صفحة MAC)', 'advanced', 'moduleName="macFilter"', 0, 2400, 2400);
+      }
+      // Every place where the page builds what it sends: its fields are joined by tabs and its lines by \n.
+      near('الحظر', 'net-control', 'getSubmitData=|function get\\w*(?:Data|List|Str)\\w*\\(|\\\\t|\\\\n', 250, 1100, ac6 ? 11500 : 7000);
+      near('الحظر', 'net-control', 'toggle-off-icon|qosListAccess', 150, 300, 3000);
       // Last in the log, whose end is what a long report keeps.
       tail.forEach(function (t) { Lab.log(t); });
       var head = (old.model ? 'الموديل: ' + old.model : 'الموديل غير مكتوب في صفحات الراوتر.') + (old.version ? '\nنسخة الراوتر: ' + old.version : '');
@@ -1057,6 +1062,123 @@ var CODES = [
       }
       if (a.lost && !down) return { ok: false, text: 'انقطع الاتصال عند الإرسال، والراوتر ما زال يعمل. لم يُعَد تشغيله (' + a.lost + ').' };
       return { ok: true, value: 'قبل الراوتر إعادة التشغيل' + (down ? '، وانقطع فعلاً.' : '، ولم ينقطع خلال 20 ثانية.') + ' انتظر دقيقتين حتى يعود.' };
+    }
+  },
+  {
+    // The AC6's own page (system.js) sends module "remoteWeb"; "any" is every address. Read back afterwards.
+    id: 'tenda-ac6-remote', step: 'الإدارة عن بعد', kind: 'router', devices: /tenda\s*ac6\b/i, change: true,
+    run: function (env) {
+      var want = /^(read|close)$/.test(env.want) ? env.want : 'open', port = String(env.port || '8080');
+      function no(text) { return { ok: false, text: text }; }
+      var old = OldTenda(env);
+      if (!old) return no('لم تظهر صفحة AC6 على هذا العنوان، ولم يتغير شيء.');
+      if (!old.enter()) return no(old.refused + ' لم يتغير شيء.');
+      function read() { var o = (old.json('/goform/getSysTools?modules=remoteWeb') || {}).remoteWeb; return o && /^(true|false)$/.test(o.remoteWebEn) && /^\d+$/.test(o.remoteWebPort) ? o : null; }
+      function state(s) { return s.remoteWebEn !== 'true' ? 'مغلقة' : 'مفتوحة على المنفذ ' + s.remoteWebPort + (s.remoteWebType === 'any' ? ' لكل العناوين' : ' للعنوان ' + s.remoteWebIP + ' فقط'); }
+      var now = read();
+      if (!now) return no('لم أجد إعداد الإدارة عن بعد في الراوتر، ولم يتغير شيء.');
+      if (want === 'read') return { ok: true, value: 'الإدارة عن بعد ' + state(now) };
+      if (want === 'open' && port !== '80' && !(Number(port) >= 1024 && Number(port) <= 65535)) return no('اختر المنفذ 80 أو من 1024 إلى 65535. لم يتغير شيء.');
+      function done(s) { return want === 'close' ? s.remoteWebEn === 'false' : s.remoteWebEn === 'true' && s.remoteWebType === 'any' && s.remoteWebPort === port; }
+      var already = done(now), code = '';
+      if (!already) {
+        Lab.progress(want === 'open' ? 'يفتح الإدارة عن بعد' : 'يغلق الإدارة عن بعد');
+        var next = want === 'open' ? ['true', 'any', now.remoteWebIP || '', port] : ['false', now.remoteWebType || 'any', now.remoteWebIP || '', now.remoteWebPort];
+        // Sent once; what counts is what the router says afterwards.
+        try {
+          var a = old.post('/goform/setSysTools', 'module1=remoteWeb&remoteWebEn=' + next[0] + '&remoteWebType=' + encodeURIComponent(next[1]) + '&remoteWebIP=' + encodeURIComponent(next[2]) + '&remoteWebPort=' + next[3]);
+          code = a.answer ? 'errCode ' + a.answer.errCode : a.code + ' ' + a.text;
+        } catch (e) { code = String(e.message).slice(0, 80); }
+        now = null;
+        for (var i = 0; i < 5; i++) {
+          Lab.sleep(2000);
+          var seen = null;
+          try { seen = read() || (old.enter() ? read() : null); } catch (e) { }
+          if (seen) now = seen;
+          if (now && done(now)) break;
+        }
+        Lab.log('AC6 REMOTE answer ' + code + ', after ' + JSON.stringify(now));
+        if (!now) return no('أُرسل الأمر (' + code + ')، ولم أستطع قراءة الحالة بعده. اضغط «قراءة الحالة» بعد دقيقة.');
+        if (!done(now)) return no('لم يقبل الراوتر التغيير (' + code + '). الإدارة عن بعد الآن ' + state(now) + '.');
+      }
+      var text = 'الإدارة عن بعد ' + state(now) + (already ? '، وكانت كذلك قبل المحاولة.' : '، وقرأت ذلك من الراوتر بعد الحفظ.');
+      if (want === 'open') {
+        var ip = '';
+        try { ip = (old.read('systemInfo').systemInfo || {}).statusWanIP || ''; } catch (e) { }
+        if (/^(?!0\.)\d+(\.\d+){3}$/.test(ip)) {
+          text += ' عنوانه من الخارج: http://' + ip + ':' + now.remoteWebPort;
+          if (/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/.test(ip)) text += ' (هذا عنوان داخلي من الشبكة الأعلى، فيُفتح منها فقط لا من الإنترنت)';
+        }
+      }
+      return { ok: true, value: text };
+    }
+  },
+  {
+    // The AC6's own update window (index.js). Searching installs nothing; "upgrade=immediately" does, and its page
+    // repeats that same address to follow the download, until "fail" or "writing". Only the offer's button sends it.
+    id: 'tenda-ac6-update', step: 'التحديث', kind: 'router', devices: /tenda\s*ac6\b/i, change: false,
+    run: function (env) {
+      function no(text) { return { ok: false, text: text }; }
+      var KEEP = ' لا تفصل الكهرباء عن الراوتر.', want = String(env.want || ''), old = OldTenda(env);
+      if (!old) return no('لم تظهر صفحة AC6 على هذا العنوان، ولم يُثبَّت شيء.');
+      if (!old.enter()) return no(old.refused + ' لم يُثبَّت شيء.');
+      function version(x) { return ((x.read('systemInfo').systemInfo || {}).softVersion || '').trim(); }
+      function find(ask) { return (old.json('/goform/getHomePageInfo?sysmanage_get_NewSoftVersion=' + ask + '&modules=hasNewSoftVersion') || {}).hasNewSoftVersion || {}; }
+      var now = version(old);
+      if (want.indexOf('install ') === 0) return install(want.slice(8));
+      Lab.progress('يطلب من الراوتر البحث عن تحديث');
+      var f = find('true');
+      for (var i = 0; i < 3 && f.hasNewSoftVersion !== 'true'; i++) { Lab.sleep(5000); f = find('false'); }
+      Lab.log('AC6 UPDATE now ' + now + ', found ' + JSON.stringify(f).slice(0, 1500));
+      if (f.hasNewSoftVersion === 'false') {
+        if ((old.read('sysTime').sysTime || {}).internetState !== 'true') return no('لا يوجد إنترنت في الراوتر، فلم يستطع البحث. لم يُثبَّت شيء.');
+        return { ok: true, value: 'لا يوجد تحديث: بحث الراوتر ولم يجد نسخة أحدث من ' + now + '.' };
+      }
+      if (f.hasNewSoftVersion !== 'true' || !f.updateVersion || !now) return no('لم تُعرف نتيجة البحث، ولم يُثبَّت شيء.');
+      var notes = [].concat(f.newVersionOptimize || []).join('\n').replace(/<[^>]*>/g, '').trim().slice(0, 700), date = f.updateDate ? ' (' + f.updateDate + ')' : '';
+      return {
+        ok: true,
+        value: 'يوجد تحديث: نسخة الراوتر ' + now + '، والجديدة ' + f.updateVersion + date + '. لم يُثبَّت شيء بعد.',
+        offer: {
+          title: 'يوجد تحديث للراوتر', button: 'تحديث', want: 'install ' + f.updateVersion,
+          text: 'النسخة الحالية: ' + now + '\nالنسخة الجديدة: ' + f.updateVersion + date + '\n\n• ينقطع الإنترنت والواي فاي بضع دقائق.\n• لا تفصل الكهرباء عن الراوتر حتى يعود.' + (notes ? '\n\nما كتبته الشركة:\n' + notes : '')
+        }
+      };
+
+      function install(chosen) {
+        var f = find('false');
+        if (!now || f.hasNewSoftVersion !== 'true' || f.updateVersion !== chosen) return no('تغيّرت النسخة المعروضة منذ البحث، فلم يُثبَّت شيء. ابحث من جديد.');
+        var start = Date.now(), silent = 0, writing = false, last = '';
+        while (!writing) {
+          var u = null;
+          try { u = (old.json('/goform/getHomePageInfo?upgrade=immediately&modules=onlineUpgradeReady') || {}).onlineUpgradeReady; } catch (e) { }
+          var line = u ? u.upgradeReady + ' ' + u.writing + ' ' + (u.upgradeErrorCode || '') : 'no answer';
+          if (line !== last) Lab.log('AC6 UPDATE ' + (last = line) + ' at ' + Math.round((Date.now() - start) / 1000) + ' s');
+          if (u && u.upgradeReady === 'fail') return no('لم يستطع الراوتر تنزيل التحديث (الخطأ ' + (u.upgradeErrorCode || '؟') + ')، وبقي على نسخته. حاول لاحقاً.');
+          silent = u ? 0 : silent + 1;
+          if ((u && u.writing === 'true') || silent >= 4) { writing = true; break; }
+          if (Date.now() - start > 8 * 60000) return no('لم ينتهِ التنزيل خلال 8 دقائق، وقد يكمل الراوتر وحده.' + KEEP);
+          var part = u && Number(u.totalSize) > 0 ? Math.floor(Number(u.downloadSize) / Number(u.totalSize) * 100) : 0;
+          Lab.progress('ينزّل الراوتر التحديث' + (part > 0 ? ': ' + part + '%' : '…') + KEEP);
+          Lab.sleep(2000);
+        }
+        // It writes the file, restarts, and forgets the sign-in: signed in again once its page is back.
+        var from = Date.now(), away = false, seen = '', tries = 0;
+        while (Date.now() - from < 7 * 60000 && tries < 8) {
+          Lab.progress((away ? 'الراوتر يعيد التشغيل، انتظر عودته.' : 'يثبّت الراوتر التحديث.') + KEEP);
+          Lab.sleep(8000);
+          var up = false;
+          try { up = Lab.http('GET', 'http://' + env.host + '/login.html', {}).code > 0; } catch (e) { }
+          if (!up) { away = true; continue; }
+          if (!away && Date.now() - from < 3 * 60000) continue;
+          tries++;
+          try { var x = OldTenda(env); seen = x && x.enter() ? version(x) : ''; } catch (e) { seen = ''; }
+          if (seen && seen !== now) return { ok: true, value: 'تم تثبيت التحديث: كانت النسخة ' + now + ' وأصبحت ' + seen + '، وقرأتها من الراوتر بعد عودته.' };
+        }
+        Lab.log('AC6 UPDATE end: version ' + (seen || 'no answer') + ', away ' + away);
+        if (!seen) return no('لم أستطع قراءة نسخة الراوتر بعد التثبيت.' + KEEP + ' تأكد أن الهاتف على شبكته، ثم اضغط «دخول» وابحث من جديد.');
+        return no('ما زال الراوتر على النسخة ' + seen + ' بعد المحاولة.' + KEEP + ' انتظر خمس دقائق ثم أعد البحث.');
+      }
     }
   },
   {
