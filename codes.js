@@ -10,7 +10,7 @@
 // Lab: tenda(modules), tendaSet(module, value), deco(path, payload), c80(text, query), tplink(page),
 //      decoRaw(path, payload, plain) (whole answer; only in newer builds), onu(path, body), http(method, url, headers, body), time(seconds), log, sleep, secret, md5,
 //      sha256, aesEncrypt(key, iv, text), aesDecrypt(key, iv, base64), progress.
-var CODES_VERSION = '43';
+var CODES_VERSION = '44';
 // Raised together with Codes.BUILD when the screens change, so an older app says that it needs a new build.
 var LAB_BUILD = 9;
 
@@ -259,7 +259,115 @@ function Huawei(env) {
   return me;
 }
 
+// Looks for TR-069 (the router reports to a server of the provider by itself). Reading only: what the router's own
+// pages say of it, where its setting is kept, and whether a server is set. Server names are shown without their
+// path, and user names and passwords never.
+function tr069(env) {
+  var base = 'http://' + env.host, word = /tr-?069|cwmp/i, own = /^(archer|tp-link archer)|c80|c6\b/i;
+  var state = {}, notes = [], seen = false;
+  function get(path) {
+    try { var a = Lab.http('GET', base + path, { 'Referer': base + '/' }); return Number(a.code) === 200 ? a.body || '' : ''; } catch (e) { return ''; }
+  }
+  // The places in a page's code that speak of it, short enough for one report.
+  function around(name, code, most) {
+    var re = /tr-?069|cwmp/ig, m, end = 0, n = 0;
+    while (n < (most || 6) && (m = re.exec(code))) {
+      if (m.index < end) continue;
+      end = m.index + 500; n++;
+      Lab.log('TR069 in ' + name + ': ' + code.slice(Math.max(0, m.index - 150), end).replace(/\s+/g, ' '));
+    }
+    return n;
+  }
+  function keep(name, value) {
+    var v = String(value === undefined || value === null ? '' : value);
+    if (/pass|pwd|secret|key/i.test(name)) { if (v) Lab.secret(v); v = v ? '(مخفي)' : '(فارغ)'; }
+    else if (/user|name|serial/i.test(name)) v = v ? '(مكتوب)' : '(فارغ)';
+    else if (/^[a-z]+:\/\//i.test(v)) v = v.replace(/^([a-z]+:\/\/)(?:[^@\/]*@)?([^\/?#]+).*$/i, '$1$2');
+    else v = v.slice(0, 60);
+    state[name] = v;
+  }
+  function flat(o, before) {
+    Object.keys(o || {}).forEach(function (k) {
+      if (o[k] && typeof o[k] === 'object') flat(o[k], before + k + '.'); else keep(before + k, o[k]);
+    });
+  }
+
+  if (/deco/i.test(env.device)) {
+    Lab.progress('يقرأ صفحة TR-069 في الديكو');
+    var forms = {};
+    ['models', 'controllers', 'stores', 'views'].forEach(function (part) {
+      var path = '/webpages/modules/advanced/system/cwmp/' + part + '.js', code = get(path);
+      if (!code || /<html/i.test(code)) return;
+      seen = true;
+      Lab.log('TR069 FILE ' + path + ' ' + code.length + ': ' + code.replace(/\s+/g, ' ').slice(0, 5000));
+      (code.match(/admin\/[\w\/]+\?form=\w+/g) || []).forEach(function (x) { forms[x] = 1; });
+    });
+    Object.keys(forms).filter(function (x) { return word.test(x); }).slice(0, 4).forEach(function (path) {
+      var a = {};
+      try { a = Lab.decoRaw(path, { operation: 'read' }, false); } catch (e) { notes.push(path + ': ' + e.message); }
+      if (Number(a.error_code) === 0 && a.result) flat(a.result, ''); else notes.push(path + ' error ' + a.error_code);
+    });
+  } else if (/tenda/i.test(env.device)) {
+    Lab.progress('يقرأ ملفات تيندا');
+    var product = {};
+    try { product = JSON.parse(get('/goform/getProductCfg?rand=' + Math.random())).productCfg || {}; } catch (e) { }
+    if (product.supportTR069 !== undefined) { notes.push('supportTR069 ' + product.supportTR069); if (/^(1|true|y)$/i.test(String(product.supportTR069))) seen = true; }
+    var files = {}, modules = {};
+    ['/', '/index.html', '/pc/index.html', '/phone/index.html'].forEach(function (page) {
+      var html = get(page), folder = page.replace(/[^\/]*$/, '');
+      (html.match(/(?:src|href)=["']?[^"'> ]+\.js/g) || []).forEach(function (x) {
+        var p = x.replace(/^\w+=["']?/, '');
+        if (/^\w+:|^\/\//.test(p)) return;
+        files[p.charAt(0) === '/' ? p : folder + p.replace(/^\.\//, '')] = 1;
+      });
+    });
+    var names = Object.keys(files);
+    // Files named after it come first; of the rest only those that are not libraries.
+    names = names.filter(function (x) { return word.test(x); }).concat(names.filter(function (x) { return !word.test(x) && !/vendor|b28n|jquery|echarts/i.test(x); })).slice(0, 40);
+    names.forEach(function (path) {
+      var code = get(path);
+      if (!word.test(code)) return;
+      if (around(path, code, word.test(path) ? 10 : 4)) notes.push('ملف ' + path);
+      (code.match(/\b\w*(?:tr069|cwmp)\w*(?:Cfg|Info|Status)\b/ig) || []).forEach(function (x) { modules[x] = 1; });
+    });
+    Lab.log('TR069 TENDA files ' + names.join(' ') + ' | modules ' + Object.keys(modules).join(' '));
+    Object.keys(modules).filter(function (x) { return !/^(CONFIG|set|get)/.test(x); }).slice(0, 5).forEach(function (m) {
+      try { var a = Lab.tenda(m)[m]; if (a) { seen = true; flat(a, ''); } } catch (e) { notes.push(m + ': ' + e.message); }
+    });
+  } else if (own.test(env.device)) {
+    Lab.progress('يقرأ صفحات الراوتر');
+    var ids = {};
+    ['/js/su/frame2.js', '/js/su/frame1.js', '/js/app/url.js'].forEach(function (path) {
+      var code = get(path), re = /\b(\w*(?:TR069|CWMP)\w*)_DATA_ID=(\d+)/ig, m;
+      while ((m = re.exec(code))) ids[m[1]] = m[2];
+      around(path, code, 5);
+    });
+    Lab.log('TR069 ARCHER blocks ' + JSON.stringify(ids));
+    // Block 100 holds the owner's own key and is never read.
+    Object.keys(ids).filter(function (n) { return ids[n] !== '100'; }).slice(0, 4).forEach(function (n) {
+      var text = Lab.c80(ids[n] + '|1,0,0');
+      if (!/^0+\s/.test(text)) { notes.push(n + ' error ' + text.slice(0, 5)); return; }
+      seen = true;
+      notes.push('مكانه ' + n + ' ' + ids[n]);
+      text.split(/\r?\n/).slice(1).forEach(function (l) { var i = l.indexOf(' '); if (i > 0 && l.slice(0, i) !== 'id') keep(l.slice(0, i), l.slice(i + 1).trim()); });
+    });
+  }
+  var lines = Object.keys(state).slice(0, 30).map(function (k) { return k + ': ' + state[k]; });
+  Lab.log('TR069 state ' + lines.join(' | ') + ' || ' + notes.join(' | '));
+  if (!seen) return { ok: true, value: 'لم أجد TR-069 مفتوحاً في هذا الراوتر. لم يتغير شيء.' + (notes.length ? '\n' + notes.join('\n') : '') };
+  var server = Object.keys(state).filter(function (k) { return /url|server|acs/i.test(k) && /^[a-z]+:\/\//i.test(state[k]); })[0];
+  return {
+    ok: true,
+    value: 'TR-069 موجود في هذا الراوتر. ' + (!lines.length ? 'لم أقرأ إعداده بعد.' : server ? 'عليه سيرفر مسجّل: ' + state[server] + '، فلن يُستبدل بدون سؤالك.' : 'لا يوجد عليه سيرفر، فهو جاهز للإضافة.') +
+      '\nلم يتغير شيء.' + (lines.length ? '\n' + lines.join('\n') : '') + (notes.length ? '\n' + notes.join('\n') : '')
+  };
+}
+
 var CODES = [
+  {
+    id: 'tr069-check', step: 'فحص TR-069', kind: 'router', devices: /archer|c80|deco|tenda/i, change: false,
+    run: function (env) { return tr069(env); }
+  },
   {
     // Block 23 counts the router's clock ticks. On an Archer C6 there are 60 in a second (300 in 5 seconds,
     // 18300 in 5 minutes), so the speed is measured over a while instead of being taken for seconds.
