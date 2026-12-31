@@ -11,7 +11,7 @@
 //      decoRaw(path, payload, plain) (whole answer; only in newer builds), onu(path, body), http(method, url, headers, body), time(seconds), log, sleep, secret, md5,
 //      keep(name, value), kept(name) (remembered on the phone for this router; only in newer builds),
 //      sha256, aesEncrypt(key, iv, text), aesDecrypt(key, iv, base64), progress.
-var CODES_VERSION = '46';
+var CODES_VERSION = '47';
 // Raised together with Codes.BUILD when the screens change, so an older app says that it needs a new build.
 var LAB_BUILD = 9;
 
@@ -260,6 +260,13 @@ function Huawei(env) {
   return me;
 }
 
+var DECO_CWMP = 'admin/cwmp?form=cwmp_info';
+// Some of the Deco's pages answer {error_code:0, result:{}}, others {success:true, data:{}}.
+function decoData(a) {
+  var d = a && (Number(a.error_code) === 0 ? a.result || a.data : a.success === true ? a.data || a.result : null);
+  return d && typeof d === 'object' && !Array.isArray(d) ? d : null;
+}
+
 // Looks for TR-069 (the router reports to a server of the provider by itself). Reading only: what the router's own
 // pages say of it, where its setting is kept, and whether a server is set. Server names are shown without their
 // path, and user names and passwords never.
@@ -313,20 +320,16 @@ function tr069(env) {
       Lab.log('TR069 FILE ' + path + ' ' + code.length + ': ' + code.replace(/\s+/g, ' ').slice(0, 5000));
       (code.match(/admin\/[\w\/]+\?form=\w+/g) || []).forEach(function (x) { forms[x] = 1; });
     });
-    // What it says of its own parts, and the usual places of the setting: reading only.
-    try {
-      var parts = Lab.decoRaw('admin/component_control?form=switch_list', { operation: 'read' }, false);
-      Lab.log('TR069 DECO parts ' + JSON.stringify(parts).slice(0, 1500));
-    } catch (e) { }
-    if (!Object.keys(forms).some(function (x) { return word.test(x); })) ['admin/cwmp?form=setting', 'admin/cwmp?form=cwmp', 'admin/cwmp?form=config', 'admin/cwmp?form=settings', 'admin/system?form=cwmp', 'admin/tr069?form=setting'].forEach(function (x) { forms[x] = 1; });
+    // Where the router's own page keeps it, as read on a Deco M4R.
+    forms[DECO_CWMP] = 1;
     Object.keys(forms).filter(function (x) { return word.test(x); }).slice(0, 6).forEach(function (path) {
       var a = {};
       // Some of its pages send this without encryption.
       [false, true].forEach(function (plain) {
-        if (Number(a.error_code) === 0) return;
+        if (decoData(a)) return;
         try { a = Lab.decoRaw(path, { operation: 'read' }, plain) || {}; } catch (e) { notes.push(path + ': ' + e.message); }
       });
-      if (Number(a.error_code) === 0 && a.result) { seen = true; notes.push('مكانه ' + path); flat(a.result, ''); } else notes.push(path + ' error ' + a.error_code);
+      if (decoData(a)) { seen = true; notes.push('مكانه ' + path); flat(decoData(a), ''); } else notes.push(path + ': ' + JSON.stringify(a).slice(0, 120));
     });
   } else if (/tenda/i.test(env.device)) {
     Lab.progress('يقرأ ملفات تيندا');
@@ -385,62 +388,121 @@ function tr069(env) {
   };
 }
 
+// Where each maker keeps the setting: f names its fields, read() gives them, writes are the ways to save them, tried in
+// turn until the router shows the new values (a Deco's page was seen, its way of saving was not), and code() writes
+// a text as the router stores it.
+function archerAcs(env) {
+  var base = 'http://' + env.host, page = Lab.http('GET', base + '/js/su/frame2.js', { 'Referer': base + '/' }).body || '';
+  var m = /\bCWMP_CONFIG_DATA_ID=(\d+)/.exec(page), block = m ? m[1] + '|1,0,0' : '';
+  if (!block) return null;
+  return {
+    f: { on: 'enable', url: 'acsURL', user: 'acsUsername', pass: 'acsPassword', inform: 'periodicInformEnable', every: 'periodicInformInterval' },
+    read: function () {
+      var o = {};
+      Lab.c80(block).split(/\r?\n/).forEach(function (l) { var n = l.indexOf(' '); if (n > 0) o[l.slice(0, n)] = l.slice(n + 1).trim(); else if (l) o[l] = ''; });
+      return o.id === block ? o : null;
+    },
+    writes: [function (v) { return Lab.c80(['id ' + block].concat(Object.keys(v).map(function (k) { return k + ' ' + v[k]; })).join('\r\n'), 'code=1&asyn=0').trim().slice(0, 5); }],
+    // The router keeps spaces and percent signs percent-encoded.
+    code: function (t) { return t.replace(/%/g, '%25').replace(/ /g, '%20'); }
+  };
+}
+function decoAcs() {
+  var last = {};
+  function send(body) {
+    var a = Lab.decoRaw(DECO_CWMP, body, false) || {};
+    return a.success === true || Number(a.error_code) === 0 ? 'ok' : String(a.errorcode || a.msg || a.error_code || 'رد غير مفهوم').slice(0, 60);
+  }
+  // Its page sends all the fields back, not only the changed ones.
+  function all(v) { var o = {}; [last, v].forEach(function (x) { Object.keys(x).forEach(function (k) { o[k] = x[k]; }); }); return o; }
+  return {
+    f: { on: 'cwmp_enable', url: 'ACS_URL', user: 'ACS_Username', pass: 'ACS_Password', inform: 'inform_enable', every: 'inform_interval' },
+    read: function () {
+      var a = Lab.decoRaw(DECO_CWMP, { operation: 'read' }, false), d = decoData(a);
+      if (!d) { this.why = JSON.stringify(a).slice(0, 160); return null; }
+      last = d;
+      return d;
+    },
+    writes: [
+      function (v) { var o = all(v); o.operation = 'write'; return send(o); },
+      function (v) { return send({ operation: 'write', params: all(v) }); }
+    ],
+    code: function (t) { return t; }
+  };
+}
+
 // Makes the router report to the server in env.server, in one press; a server that is there already is replaced,
-// after its setting was kept on the phone. env.want 'off' takes it back. Known for the Archer family, whose block
-// CWMP_CONFIG was seen on a C80; the others are looked at only, until their fields are known.
+// after its setting was kept on the phone. env.want 'off' takes it back. What counts is what the router says
+// afterwards. Seen on an Archer C80 and, its page only, on a Deco M4R; others are looked at only.
 function serverLink(env) {
   function no(text) { return { ok: false, text: text }; }
   if (!env.server) return no('تحتاج هذه الخطوة تطبيق مختبر أحدث. لم يتغير شيء.');
   var off = env.want === 'off', to = env.server;
   if (!off && !/^https?:\/\/[^\s\/]+\S*$/i.test(to.url || '')) return no('اكتب رابط السيرفر مرة واحدة في «السيرفر» أسفل الصفحة. لم يتغير شيء.');
-  if (/deco|tenda/i.test(env.device)) {
+  if (/tenda/i.test(env.device)) {
     var look = tr069(env);
     return no('الكتابة غير معروفة بعد لهذا الراوتر، فلم يتغير شيء. أرسل تقريره لأضيفها.\n' + (look.value || look.text));
   }
-  var base = 'http://' + env.host, page = Lab.http('GET', base + '/js/su/frame2.js', { 'Referer': base + '/' }).body || '';
-  var m = /\bCWMP_CONFIG_DATA_ID=(\d+)/.exec(page), block = m ? m[1] + '|1,0,0' : '';
-  var FIELDS = ['enable', 'acsURL', 'acsUsername', 'acsPassword', 'periodicInformEnable', 'periodicInformInterval'];
-  function read() {
-    var o = {};
-    Lab.c80(block).split(/\r?\n/).forEach(function (l) { var n = l.indexOf(' '); if (n > 0) o[l.slice(0, n)] = l.slice(n + 1).trim(); else if (l) o[l] = ''; });
-    if (o.acsPassword) Lab.secret(o.acsPassword);
-    return o;
-  }
-  // The router keeps spaces and percent signs percent-encoded.
-  function code(v) { return String(v || '').replace(/%/g, '%25').replace(/ /g, '%20'); }
-  function site(url) { return url.replace(/^([a-z]+:\/\/)(?:[^@\/]*@)?([^\/?#]+).*$/i, '$1$2'); }
   Lab.progress(off ? 'يلغي الربط بالسيرفر' : 'يربط الراوتر بالسيرفر');
-  var now = block ? read() : {};
-  if (now.id !== block || !/^[01]$/.test(now.enable || '') || FIELDS.some(function (f) { return now[f] === undefined; })) return no('لم أجد إعداد TR-069 في هذا الراوتر، ولم يتغير شيء.');
-  var next = {}, mine = code(to.url), old = null;
+  var acs = /deco/i.test(env.device) ? decoAcs() : archerAcs(env), raw = acs && acs.read(), f = acs && acs.f;
+  function str(v) { return v === undefined || v === null ? '' : String(v); }
+  // The router's own way of writing yes and no, taken from what it answered.
+  function flag(old, yes) {
+    if (typeof old === 'boolean') return yes;
+    if (typeof old === 'number') return yes ? 1 : 0;
+    if (/^(on|off)$/.test(old)) return yes ? 'on' : 'off';
+    return /^[01]$/.test(old) ? (yes ? '1' : '0') : null;
+  }
+  function isOn(v) { return v === true || v === 1 || v === 'on' || v === '1'; }
+  function site(url) { return str(url).replace(/^([a-z]+:\/\/)(?:[^@\/]*@)?([^\/?#]+).*$/i, '$1$2'); }
+  if (!raw || flag(raw[f.on], true) === null || raw[f.url] === undefined || flag(raw[f.inform], true) === null || raw[f.every] === undefined) {
+    if (raw) Lab.log('SERVER fields ' + Object.keys(raw).join(' ') + ' | on ' + raw[f.on] + ' inform ' + raw[f.inform] + ' every ' + raw[f.every]);
+    return no('لم أجد إعداد TR-069 كما أعرفه في هذا الراوتر، ولم يتغير شيء.' + (acs && acs.why ? ' رد الراوتر: ' + acs.why : ''));
+  }
+  var KEYS = ['on', 'url', 'user', 'pass', 'inform', 'every'].map(function (k) { return f[k]; });
+  function learn(o) { if (o[f.pass]) Lab.secret(o[f.pass]); }
+  learn(raw);
+  var next = {}, mine = acs.code(to.url), old = null;
   try { old = JSON.parse(Lab.kept('acs') || 'null'); } catch (e) { }
   if (off) {
     // Only what the lab wrote is taken back.
-    if (!old || (now.acsURL !== old.wrote && now.acsURL !== mine)) return no('هذا الراوتر غير مربوط من هذا الهاتف، فلم يتغير شيء.' + (now.acsURL ? ' السيرفر المسجّل: ' + site(now.acsURL) : ''));
-    next = old.before;
+    if (!old || (raw[f.url] !== old.wrote && raw[f.url] !== mine)) return no('هذا الراوتر غير مربوط من هذا الهاتف، فلم يتغير شيء.' + (raw[f.url] ? ' السيرفر المسجّل: ' + site(raw[f.url]) : ''));
+    KEYS.forEach(function (k) { next[k] = old.before[k] === undefined ? '' : old.before[k]; });
   } else {
-    next = { enable: '1', acsURL: mine, acsUsername: code(to.user), acsPassword: code(to.password), periodicInformEnable: '1', periodicInformInterval: '300' };
+    next[f.on] = flag(raw[f.on], true); next[f.url] = mine; next[f.user] = acs.code(str(to.user)); next[f.pass] = acs.code(str(to.password));
+    next[f.inform] = flag(raw[f.inform], true); next[f.every] = typeof raw[f.every] === 'number' ? 300 : '300';
     // A second press must not take the lab's own setting for the one before it.
-    if (!old || now.acsURL !== old.wrote) { old = { before: {} }; FIELDS.forEach(function (f) { old.before[f] = now[f]; }); }
+    if (!old || raw[f.url] !== old.wrote) { old = { before: {} }; KEYS.forEach(function (k) { old.before[k] = raw[k]; }); }
     old.wrote = mine;
     Lab.keep('acs', JSON.stringify(old));
   }
-  function same(s) { return FIELDS.every(function (f) { return s[f] === next[f]; }); }
-  var already = same(now), was = now.acsURL;
-  if (!already) {
+  // A router may leave its password out of the answer; that alone is not a refusal.
+  function unseen(s) { return str(next[f.pass]) !== '' && (str(s[f.pass]) === '' || /^\*+$/.test(str(s[f.pass]))); }
+  function wrong(s) { return KEYS.filter(function (k) { return str(s[k]) !== str(next[k]) && !(k === f.pass && unseen(s)); }); }
+  var now = raw, was = raw[f.url], already = !wrong(raw).length && !unseen(raw), said = [];
+  for (var i = 0; !already && i < acs.writes.length && (i === 0 || wrong(now).length); i++) {
     var answer = '';
-    try { answer = Lab.c80(['id ' + block].concat(FIELDS.map(function (f) { return f + ' ' + next[f]; })).join('\r\n'), 'code=1&asyn=0').trim(); } catch (e) { answer = e.message; }
-    Lab.sleep(2000);
-    now = read();
-    Lab.log('SERVER wrote ' + (off ? 'old setting' : site(next.acsURL)) + ' -> ' + answer.slice(0, 5) + ', now enable ' + now.enable + ' url ' + site(now.acsURL || '') + ' every ' + now.periodicInformInterval);
-    if (!same(now)) return no('لم يقبل الراوتر الإعداد كاملاً (' + answer.slice(0, 5) + '). المسجّل الآن: ' + (now.acsURL ? site(now.acsURL) : 'لا يوجد سيرفر') + '. الخانات المختلفة: ' + FIELDS.filter(function (f) { return now[f] !== next[f]; }).join('، '));
+    try { answer = acs.writes[i](next); } catch (e) { answer = str(e.message).slice(0, 60); }
+    said.push(answer);
+    for (var t = 0; t < 3; t++) {
+      Lab.sleep(2000);
+      var seen = null;
+      try { seen = acs.read(); } catch (e) { }
+      if (seen) { now = seen; learn(now); if (!wrong(now).length) break; }
+    }
+    Lab.log('SERVER way ' + (i + 1) + ' wrote ' + (off ? 'old setting' : site(mine)) + ' -> ' + answer + ', now on ' + now[f.on] + ' url ' + site(now[f.url]) + ' every ' + now[f.every] + ' differs ' + wrong(now).join(' '));
   }
+  var bad = wrong(now);
   if (off) {
+    // Some routers take no empty address; switched off, it reaches no one.
+    if (bad.length && !(!isOn(next[f.on]) && !isOn(now[f.on]))) return no('لم يقبل الراوتر إرجاع الإعداد القديم (' + said.join('، ') + '). المسجّل الآن: ' + (now[f.url] ? site(now[f.url]) : 'لا يوجد سيرفر'));
     Lab.keep('acs', null);
-    return { ok: true, value: 'أُلغي الربط، وعاد الإعداد القديم' + (now.acsURL ? ': ' + site(now.acsURL) : ': بلا سيرفر') + '. قرأت ذلك من الراوتر.' };
+    return { ok: true, value: 'أُلغي الربط' + (bad.length ? '، وتوقف TR-069. بقي في الراوتر من الإعداد السابق: ' + bad.join('، ') : '، وعاد الإعداد القديم' + (now[f.url] ? ': ' + site(now[f.url]) : ': بلا سيرفر')) + '. قرأت ذلك من الراوتر.' };
   }
-  return { ok: true, value: 'تم الربط ✓ السيرفر: ' + site(now.acsURL) + '، ويرسل كل 5 دقائق. قرأت ذلك من الراوتر' + (already ? '، وكان كذلك قبل المحاولة.' : ' بعد الحفظ.') +
-    (!already && was && was !== now.acsURL ? '\nمُسح السيرفر السابق: ' + site(was) + '، وهو محفوظ لـ«إلغاء الربط».' : '') };
+  if (bad.length) return no('لم يقبل الراوتر الإعداد كاملاً (' + said.join('، ') + '). المسجّل الآن: ' + (now[f.url] ? site(now[f.url]) : 'لا يوجد سيرفر') + '. الخانات المختلفة: ' + bad.join('، '));
+  return { ok: true, value: 'تم الربط ✓ السيرفر: ' + site(now[f.url]) + '، ويرسل كل 5 دقائق. قرأت ذلك من الراوتر' + (already ? '، وكان كذلك قبل المحاولة.' : ' بعد الحفظ.') +
+    (unseen(now) ? '\nلا يعرض الراوتر الباسورد، فلم أتأكد منه.' : '') +
+    (!already && was && was !== now[f.url] ? '\nمُسح السيرفر السابق: ' + site(was) + '، وهو محفوظ لـ«إلغاء الربط».' : '') };
 }
 
 var CODES = [
