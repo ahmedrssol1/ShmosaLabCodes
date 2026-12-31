@@ -11,7 +11,7 @@
 //      decoRaw(path, payload, plain) (whole answer; only in newer builds), onu(path, body), http(method, url, headers, body), time(seconds), log, sleep, secret, md5,
 //      keep(name, value), kept(name) (remembered on the phone for this router; only in newer builds),
 //      sha256, aesEncrypt(key, iv, text), aesDecrypt(key, iv, base64), progress.
-var CODES_VERSION = '66';
+var CODES_VERSION = '67';
 // Raised together with Codes.BUILD when the screens change, so an older app says that it needs a new build.
 var LAB_BUILD = 10;
 
@@ -912,7 +912,7 @@ function serverLink(env) {
 
 var CODES = [
   {
-    id: 'server-link', step: 'الربط بالسيرفر', kind: 'router', devices: /archer|c80|deco|tenda(?!\s*ac(?:6|8|19)\b)/i, change: true,
+    id: 'server-link', step: 'الربط بالسيرفر', kind: 'router', devices: /archer|c80|deco|tenda(?!\s*(?:ac(?:6|8|19)|f3)\b)/i, change: true,
     run: function (env) { return serverLink(env); }
   },
   {
@@ -2061,7 +2061,7 @@ var CODES = [
   },
   {
     // Seen in the RX2 Pro's own Router Info page (routerInfo.js): systemCfg.runTime.
-    id: 'tenda-runtime', step: 'مدة تشغيل الجهاز', kind: 'router', devices: /tenda(?!\s*ac(?:6|8|19)\b)/i, change: false,
+    id: 'tenda-runtime', step: 'مدة تشغيل الجهاز', kind: 'router', devices: /tenda(?!\s*(?:ac(?:6|8|19)|f3)\b)/i, change: false,
     run: function (env) {
       var old = OldTenda(env);
       if (old) {
@@ -2322,17 +2322,20 @@ var CODES = [
   }
 ];
 
-// The AC8 (V03.03.10.03) writes these four orders exactly as the AC6 does, as its own scripts showed.
-['restart', 'block', 'remote', 'update'].forEach(function (x) {
-  var from = CODES.filter(function (c) { return c.id === 'tenda-ac6-' + x; })[0], to = {};
-  Object.keys(from).forEach(function (k) { to[k] = from[k]; });
-  to.id = 'tenda-ac8-' + x;
-  to.devices = /tenda\s*ac8\b/i;
-  CODES.push(to);
+// These models write the four orders as the AC6 does. The scripts of the AC8 (V03.03.10.03) showed it; the F3
+// (V03.03.01.40) has the same pages and addresses, and signs in as the AC6 does.
+[['ac8', /tenda\s*ac8\b/i], ['f3', /tenda\s*f3\b/i]].forEach(function (model) {
+  ['restart', 'block', 'remote', 'update'].forEach(function (x) {
+    var from = CODES.filter(function (c) { return c.id === 'tenda-ac6-' + x; })[0], to = {};
+    Object.keys(from).forEach(function (k) { to[k] = from[k]; });
+    to.id = 'tenda-' + model[0] + '-' + x;
+    to.devices = model[1];
+    CODES.push(to);
+  });
 });
 
 // Types still to be worked on, shown in «المطلوب».
-var TARGETS = ['Tenda RX2 Pro', 'TP-Link Archer C6', 'TP-Link Archer C80', 'TP-Link WR940N', 'TP-Link WR845N', 'TP-Link Deco', 'Tenda AC6', 'Tenda AC8', 'Tenda AC19', 'Huawei WS5200', 'Xiaomi', 'Mercusys', 'MikroTik'];
+var TARGETS = ['Tenda RX2 Pro', 'TP-Link Archer C6', 'TP-Link Archer C80', 'TP-Link WR940N', 'TP-Link WR845N', 'TP-Link Deco', 'Tenda AC6', 'Tenda AC8', 'Tenda AC19', 'Tenda F3', 'Huawei WS5200', 'Xiaomi', 'Mercusys', 'MikroTik'];
 
 // What has been proven on the real devices, by type and step, with where the code is. It is kept here
 // so that a new install of the lab, or cleared results, never lose it. Types and steps only.
@@ -2409,6 +2412,9 @@ var HOW = [
 // Steps that a type does not offer at all, so they do not count against it:
 // { kind: 'router', devices: /deco/i, step: '...' }
 var SKIP = [
+  // The F3 (V03.03.01.40) shows how long the internet is connected only, and nine of its scripts have no TR-069.
+  { kind: 'router', devices: /tenda\s*f3\b/i, step: 'مدة تشغيل الجهاز' },
+  { kind: 'router', devices: /tenda\s*f3\b/i, step: 'الربط بالسيرفر' },
   // The AC8 (V03.03.10.03) shows how long the internet is connected, not how long it runs.
   { kind: 'router', devices: /tenda\s*ac8\b/i, step: 'مدة تشغيل الجهاز' },
   // Neither its switches (macro_config.js) nor the scripts read speak of TR-069.
