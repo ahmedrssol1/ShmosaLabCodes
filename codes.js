@@ -11,7 +11,7 @@
 //      decoRaw(path, payload, plain) (whole answer; only in newer builds), onu(path, body), http(method, url, headers, body), time(seconds), log, sleep, secret, md5,
 //      keep(name, value), kept(name) (remembered on the phone for this router; only in newer builds),
 //      sha256, aesEncrypt(key, iv, text), aesDecrypt(key, iv, base64), progress.
-var CODES_VERSION = '49';
+var CODES_VERSION = '50';
 // Raised together with Codes.BUILD when the screens change, so an older app says that it needs a new build.
 var LAB_BUILD = 9;
 
@@ -274,7 +274,7 @@ function tr069(env) {
   // A Deco serves its pages over https only, and answers http with a redirect. Builds up to 278ef31 do not take
   // its own certificate here, so it is also asked through its signed-in session below.
   var base = (/deco/i.test(env.device) ? 'https://' : 'http://') + env.host, word = /tr-?069|cwmp/i, own = /^(archer|tp-link archer)|c80|c6\b/i;
-  var state = {}, notes = [], seen = false, opened = 0, unread = [];
+  var state = {}, notes = [], seen = false, opened = 0, unread = [], dropped = false;
   function get(path) {
     var why;
     try {
@@ -324,11 +324,18 @@ function tr069(env) {
     forms[DECO_CWMP] = 1;
     Object.keys(forms).filter(function (x) { return word.test(x); }).slice(0, 6).forEach(function (path) {
       var a = {};
-      // Some of its pages send this without encryption.
-      [false, true].forEach(function (plain) {
-        if (decoData(a)) return;
-        try { a = Lab.decoRaw(path, { operation: 'read' }, plain) || {}; } catch (e) { notes.push(path + ': ' + e.message); }
-      });
+      // Some of its pages send this without encryption. When the phone loses the router, the same question is asked once more.
+      function ask(plain) {
+        for (var i = 0; i < 2; i++) {
+          try { return Lab.decoRaw(path, { operation: 'read' }, plain) || {}; } catch (e) {
+            var lost = /abort|reset|time(d )?-?out|unreachable|closed|refused|failed to connect|broken pipe|end of stream/i.test(String(e.message));
+            if (!lost || i) { if (lost) dropped = true; notes.push(path + ': ' + e.message); return null; }
+            Lab.sleep(3000);
+          }
+        }
+      }
+      a = ask(false) || {};
+      if (!decoData(a) && !dropped) a = ask(true) || {};
       if (decoData(a)) { seen = true; notes.push('مكانه ' + path); flat(decoData(a), ''); } else notes.push(path + ': ' + JSON.stringify(a).slice(0, 120));
     });
   } else if (/tenda/i.test(env.device)) {
@@ -378,6 +385,7 @@ function tr069(env) {
   }
   var lines = Object.keys(state).slice(0, 30).map(function (k) { return k + ': ' + state[k]; });
   Lab.log('TR069 state ' + lines.join(' | ') + ' || ' + notes.join(' | '));
+  if (!seen && dropped) return { ok: false, text: 'انقطع الاتصال بالراوتر أثناء الفحص، فلا أعرف هل TR-069 موجود فيه. لم يتغير شيء. تأكد أن الهاتف على واي فاي الراوتر وجرّب مرة أخرى.\n' + notes.join('\n') };
   if (!seen && !opened && unread.length) return { ok: false, text: 'لم أستطع قراءة صفحات الراوتر، فلا أعرف هل TR-069 موجود فيه. لم يتغير شيء. (' + unread.filter(function (x, i, l) { return l.indexOf(x) === i; }).join('، ').slice(0, 160) + ')' + (notes.length ? '\n' + notes.join('\n') : '') };
   if (!seen) return { ok: true, value: 'لم أجد TR-069 مفتوحاً في هذا الراوتر. لم يتغير شيء.' + (notes.length ? '\n' + notes.join('\n') : '') };
   var server = Object.keys(state).filter(function (k) { return /url|server|acs/i.test(k) && /^[a-z]+:\/\//i.test(state[k]); })[0];
@@ -389,7 +397,7 @@ function tr069(env) {
 }
 
 // Where each maker keeps the setting: f names its fields, read() gives them, writes are the ways to save them, tried in
-// turn until the router shows the new values (a Deco's page was seen, its way of saving was not), and code() writes
+// turn until the router shows the new values, and code() writes
 // a text as the router stores it.
 function archerAcs(env) {
   var base = 'http://' + env.host, page = Lab.http('GET', base + '/js/su/frame2.js', { 'Referer': base + '/' }).body || '';
@@ -432,7 +440,7 @@ function decoAcs() {
 
 // Makes the router report to the server in env.server, in one press; a server that is there already is replaced,
 // after its setting was kept on the phone. env.want 'off' takes it back. What counts is what the router says
-// afterwards. Seen on an Archer C80 and, its page only, on a Deco M4R; others are looked at only.
+// afterwards. Linked and taken back on a Deco M4R; only read on an Archer C80 so far.
 function serverLink(env) {
   function no(text) { return { ok: false, text: text }; }
   if (!env.server) return no('تحتاج هذه الخطوة تطبيق مختبر أحدث. لم يتغير شيء.');
@@ -1104,7 +1112,7 @@ var PROVEN = {
   },
   'TP-Link Deco M4R': {
     'الدخول': 'منقول إلى شموسة', 'اسم الشبكة': 'منقول إلى شموسة', 'رمز الشبكة': 'منقول إلى شموسة', 'عدد المتصلين': 'منقول إلى شموسة',
-    'إعادة تشغيل': 'منقول إلى شموسة', 'التحديث': 'منقول إلى شموسة'
+    'إعادة تشغيل': 'منقول إلى شموسة', 'التحديث': 'منقول إلى شموسة', 'الربط بالسيرفر': 'المختبر فقط'
   },
   'Huawei WS5200': {
     'الدخول': 'منقول إلى شموسة', 'اسم الشبكة': 'منقول إلى شموسة', 'عدد المتصلين': 'منقول إلى شموسة',
