@@ -11,7 +11,7 @@
 //      decoRaw(path, payload, plain) (whole answer; only in newer builds), onu(path, body), http(method, url, headers, body), time(seconds), log, sleep, secret, md5,
 //      keep(name, value), kept(name) (remembered on the phone for this router; only in newer builds),
 //      sha256, aesEncrypt(key, iv, text), aesDecrypt(key, iv, base64), progress.
-var CODES_VERSION = '50';
+var CODES_VERSION = '51';
 // Raised together with Codes.BUILD when the screens change, so an older app says that it needs a new build.
 var LAB_BUILD = 9;
 
@@ -267,6 +267,90 @@ function decoData(a) {
   return d && typeof d === 'object' && !Array.isArray(d) ? d : null;
 }
 
+// The older Tenda pages (seen on one of 2017): /goform with a cookie, not the encrypted sign-in of the RX2 family.
+// null means a newer one. Nothing here writes to the router apart from the sign-in itself.
+function OldTenda(env) {
+  var base = 'http://' + env.host, self = {}, all = null;
+  // A redirect is followed by hand: the page behind it says whether the router still knows us.
+  function get(path) {
+    for (var i = 0; i < 4; i++) {
+      var a = Lab.http('GET', base + path, { 'Referer': base + '/index.html' });
+      if (!(a.code >= 300 && a.code < 400)) return { code: a.code, body: a.body || '', path: path };
+      var to = String((a.headers || {}).location || '').replace(/^https?:\/\/[^\/]+/i, '');
+      if (!to || to === path) return { code: a.code, body: '', path: path };
+      path = to.charAt(0) === '/' ? to : '/' + to;
+    }
+    return { code: 0, body: '', path: path };
+  }
+  function login(page) { return /login\.(js|css)|\|\s*LOGIN/i.test(page.body) || /login\.html/.test(page.path); }
+  // Only when its page is plainly the older one: a newer router locks its sign-in after a few wrong tries.
+  var first = get('/login.html').body;
+  if (/chunk-crypto-js/.test(first) || !/reasy-?ui/i.test(first)) return null;
+  function json(path) {
+    var a = get(path + (path.indexOf('?') < 0 ? '?' : '&') + 'random=' + Math.random());
+    try { return a.code === 200 ? JSON.parse(a.body) : null; } catch (e) { return null; }
+  }
+  self.read = function (names) { return json('/goform/getStatus?modules=' + names) || {}; };
+  // The ways of the main app, the one that worked on the real router first.
+  self.enter = function () {
+    var ways = [btoa(unescape(encodeURIComponent(env.password))), Lab.md5(env.password), env.password];
+    for (var i = 0; i < ways.length; i++) {
+      Lab.secret(ways[i]);
+      var a = Lab.http('POST', base + '/login/Auth', { 'Referer': base + '/login.html', 'Origin': base, 'Content-Type': 'application/x-www-form-urlencoded' }, 'password=' + encodeURIComponent(ways[i]));
+      if (/login/i.test(String((a.headers || {}).location || ''))) continue;
+      if (self.read('internetStatus').internetStatus) { Lab.log('OLD TENDA signed in, way ' + (i + 1)); return true; }
+    }
+    return false;
+  };
+  // The router's own pages and scripts, found from its index page on; libraries and languages are left out.
+  self.pages = function () {
+    if (all) return all;
+    all = {};
+    var wait = ['/index.html', '/main.html'], known = {}, n = 0;
+    wait.forEach(function (x) { known[x] = 1; });
+    function add(path) {
+      path = path.replace(/[?#].*$/, '').replace(/\/\.\//g, '/').replace(/[^\/]+\/\.\.\//g, '');
+      if (known[path] || /login|respond|html5shiv|\/j\.js|jquery|b28n|\/lang\/|reasy-ui|echarts|highcharts/i.test(path)) return;
+      known[path] = 1;
+      wait.push(path);
+    }
+    while (wait.length && n < 70) {
+      var path = wait.shift(), page = get(path), dir = path.replace(/[^\/]*$/, '');
+      n++;
+      if (page.code !== 200 || !page.body || login(page)) continue;
+      if (/\.js$/.test(path) && /^\s*<(!doctype|html)/i.test(page.body)) continue;
+      all[path] = page.body;
+      (page.body.match(/src\s*=\s*["'][^"']+\.js/gi) || []).forEach(function (x) { x = x.replace(/^src\s*=\s*["']/i, ''); if (!/^\w+:|^\/\//.test(x)) add(x.charAt(0) === '/' ? x : dir + x); });
+      (page.body.match(/["'][\w.\/-]+\.html\b/g) || []).forEach(function (x) { x = x.slice(1).replace(/^\.\//, ''); add(x.charAt(0) === '/' ? x : '/' + x); });
+      // A menu can name its pages without their ending; each has a script of the same name.
+      (page.body.match(/data-(?:target|page|src|url|menu)\s*=\s*["'][\w-]+["']/gi) || []).forEach(function (x) { var w = x.replace(/^[^"']*["']|["']$/g, ''); add('/' + w + '.html'); add('/js/' + w + '.js'); });
+      if (n % 10 === 0) Lab.progress('يقرأ صفحات تيندا (' + n + ')');
+    }
+    Lab.log('OLD TENDA files ' + Object.keys(all).join(' '));
+    return all;
+  };
+  // What the router says of itself. Names, accounts and keys are not shown.
+  self.about = function () {
+    var out = {}, info = self.read('systemInfo,sysTime,deviceStatistics'), more = json('/goform/getproductInfo?modules=productInfo') || {};
+    (function walk(o, name) {
+      Object.keys(o || {}).forEach(function (k) {
+        if (o[k] && typeof o[k] === 'object') return walk(o[k], k);
+        out[k] = /pass|pwd|key|user|account|serial|\bsn\b|mac|ssid/i.test(k) ? '***' : String(o[k]).slice(0, 60);
+      });
+    })({ a: info, b: more }, '');
+    var config = get('/js/libs/macro_config.js').body;
+    if (/^\s*</.test(config)) config = '';
+    Lab.log('OLD TENDA about ' + JSON.stringify(out) + ' | config ' + config.replace(/\s+/g, ' ').slice(0, 1500));
+    var keys = Object.keys(out), m = null;
+    keys.forEach(function (k) { if (!m && /model|product(name|id)?$|dev(ice)?name/i.test(k) && /[a-z]/i.test(out[k]) && /\d/.test(out[k])) m = out[k]; });
+    if (!m) { var c = /\w*(?:MODEL|PRODUCT)\w*\s*[:=]\s*["']([\w .-]{2,24})["']/i.exec(config); if (c && /[a-z]/i.test(c[1]) && /\d/.test(c[1])) m = c[1].trim(); }
+    self.model = m ? m.replace(/^tenda\s*/i, '') : '';
+    self.version = keys.filter(function (k) { return /soft|firmware/i.test(k) && /ver/i.test(k); }).map(function (k) { return out[k]; })[0] || '';
+    return out;
+  };
+  return self;
+}
+
 // Looks for TR-069 (the router reports to a server of the provider by itself). Reading only: what the router's own
 // pages say of it, where its setting is kept, and whether a server is set. Server names are shown without their
 // path, and user names and passwords never.
@@ -274,7 +358,7 @@ function tr069(env) {
   // A Deco serves its pages over https only, and answers http with a redirect. Builds up to 278ef31 do not take
   // its own certificate here, so it is also asked through its signed-in session below.
   var base = (/deco/i.test(env.device) ? 'https://' : 'http://') + env.host, word = /tr-?069|cwmp/i, own = /^(archer|tp-link archer)|c80|c6\b/i;
-  var state = {}, notes = [], seen = false, opened = 0, unread = [], dropped = false;
+  var state = {}, notes = [], seen = false, opened = 0, unread = [], dropped = false, old = null;
   function get(path) {
     var why;
     try {
@@ -338,6 +422,24 @@ function tr069(env) {
       if (!decoData(a) && !dropped) a = ask(true) || {};
       if (decoData(a)) { seen = true; notes.push('مكانه ' + path); flat(decoData(a), ''); } else notes.push(path + ': ' + JSON.stringify(a).slice(0, 120));
     });
+  } else if (/tenda/i.test(env.device) && (old = OldTenda(env))) {
+    Lab.progress('يقرأ صفحات تيندا');
+    if (!old.enter()) return { ok: false, text: 'لم يقبل الراوتر الدخول، فلم أفحص TR-069. لم يتغير شيء.' };
+    var parts = old.pages(), found = {};
+    opened = Object.keys(parts).length;
+    if (!opened) return { ok: false, text: 'دخلت، لكن لم أستطع قراءة صفحات الراوتر. لا أعرف هل TR-069 موجود فيه. لم يتغير شيء.' };
+    Object.keys(parts).forEach(function (path) {
+      if (!word.test(parts[path])) return;
+      // The word alone is not the page: a library or a hidden menu can carry it.
+      if (around(path, parts[path], 4)) notes.push('ذُكر في ' + path);
+      (parts[path].match(/goform\/get\w*(?:tr069|cwmp)\w*/ig) || []).forEach(function (x) { found[x] = 1; });
+    });
+    Object.keys(found).slice(0, 4).forEach(function (x) {
+      var a = null;
+      try { a = JSON.parse(Lab.http('GET', base + '/' + x + '?random=' + Math.random(), { 'Referer': base + '/index.html' }).body); } catch (e) { }
+      if (a) { seen = true; notes.push('مكانه ' + x); flat(a, ''); }
+    });
+    if (!seen) notes.push('قرأت ' + opened + ' ملفاً من صفحاته.');
   } else if (/tenda/i.test(env.device)) {
     Lab.progress('يقرأ ملفات تيندا');
     var product = {};
@@ -851,9 +953,70 @@ var CODES = [
     }
   },
   {
+    // Reading only: the model, and the router's own orders for what the lab cannot do yet on the older Tenda
+    // pages. They are taken from its scripts, so that nothing is guessed when the writing codes are made.
+    id: 'tenda-old-orders', step: 'أوامر تيندا القديم', kind: 'router', devices: /tenda(?!\s*(rx|tx|be|ex|mx)\d)/i, change: false,
+    run: function (env) {
+      Lab.progress('يدخل إلى الراوتر');
+      var old = OldTenda(env);
+      if (!old) return { ok: true, value: 'هذا تيندا من الجيل الجديد، ولا يحتاج هذه القراءة.' };
+      if (!old.enter()) return { ok: false, text: 'لم يقبل الراوتر الدخول. لم يتغير شيء.' };
+      old.about();
+      var pages = old.pages(), files = Object.keys(pages), orders = {}, missing = [];
+      files.forEach(function (f) { (pages[f].match(/goform\/\w+/g) || []).forEach(function (x) { orders[x.slice(7)] = f; }); });
+      var tail = [], groups = [
+        ['الحظر', /macFilter|blackList|qosListAccess|netControl|onlineList|parentAccess/i], ['إعادة تشغيل', /reboot|restart/i],
+        ['التحديث', /upgrade|newVersion|checkVersion|onlineUp/i], ['الإدارة عن بعد', /remoteWeb|remoteIp|remoteManag|webRemote|remoteEn|remotePort/i],
+        ['مدة تشغيل الجهاز', /run_?time|up_?time|running/i], ['الموديل', /product_?(model|name)|device_?model|softVersion/i]
+      ];
+      groups.forEach(function (g) {
+        var best = [];
+        files.forEach(function (f) {
+          var re = new RegExp(g[1].source, 'ig'), code = pages[f], m, end = -1;
+          while ((m = re.exec(code))) {
+            if (m.index < end) continue;
+            var from = Math.max(0, m.index - 250), piece = code.slice(from, m.index + 450);
+            end = m.index + 450;
+            best.push([(/goform\/(set|Sys|sys)/.test(piece) ? 4 : /goform/.test(piece) ? 2 : 0) + (/\.js$/.test(f) ? 1 : 0) + (/data|submit/i.test(piece) ? 1 : 0), f, piece.replace(/\s+/g, ' ')]);
+          }
+        });
+        best.sort(function (a, b) { return b[0] - a[0]; });
+        if (!best.length) { missing.push(g[0]); return; }
+        best.slice(0, 2).forEach(function (x) { tail.push('ORDER ' + g[0] + ' in ' + x[1] + ': ' + x[2]); });
+        // How the page puts together what it sends.
+        var code = pages[best[0][1]], at = code.search(/getSubmitData|getData\s*=|subData|submitStr/);
+        if (at >= 0) tail.push('  SENDS ' + code.slice(at, at + 550).replace(/\s+/g, ' '));
+      });
+      // Last in the log, whose end is what a long report keeps.
+      Lab.log('ORDERS all ' + Object.keys(orders).sort().map(function (k) { return k + ' (' + orders[k].replace(/^.*\//, '') + ')'; }).join(' ').slice(0, 3500));
+      tail.forEach(function (t) { Lab.log(t); });
+      var head = (old.model ? 'الموديل: ' + old.model : 'لا يكتب الراوتر موديله في صفحاته، فاكتبه من الملصق أسفله.') + (old.version ? '\nنسخة الراوتر: ' + old.version : '');
+      if (!files.length || !Object.keys(orders).length) return { ok: false, text: head + '\nدخلت، لكن لم أجد أوامر الراوتر في صفحاته. لم يتغير شيء.', model: old.model };
+      return {
+        ok: true, model: old.model,
+        value: head + '\nقرأت ' + files.length + ' ملفاً، وفيها ' + Object.keys(orders).length + ' أمراً. لم يتغير شيء.' +
+          (missing.length ? '\nلم أجد أمراً لـ: ' + missing.join('، ') : '') + '\nأرسل تقرير الراوتر كاملاً لأكتب أوامره.'
+      };
+    }
+  },
+  {
     // Seen in the RX2 Pro's own Router Info page (routerInfo.js): systemCfg.runTime.
     id: 'tenda-runtime', step: 'مدة تشغيل الجهاز', kind: 'router', devices: /tenda/i, change: false,
-    run: function () {
+    run: function (env) {
+      var old = OldTenda(env);
+      if (old) {
+        if (!old.enter()) return { ok: false, text: 'لم يقبل الراوتر الدخول.' };
+        var one = old.about(), then = Date.now(), name = Object.keys(one).filter(function (k) { return /^\w*(run|up|running|work|boot)_?time$/i.test(k); });
+        if (!name.length) return { ok: false, text: 'لا يعرض الراوتر مدة تشغيله في صفحة الحالة. الموجود: ' + Object.keys(one).join(' ').slice(0, 600), model: old.model };
+        // Only a number that moves with the clock is a running time in seconds.
+        var a = Number(one[name[0]]);
+        if (one[name[0]] === '' || isNaN(a)) return { ok: true, value: one[name[0]], model: old.model };
+        Lab.sleep(6000);
+        var b = Number(old.about()[name[0]]), speed = (b - a) / ((Date.now() - then) / 1000);
+        Lab.log('OLD TENDA ' + name[0] + ' ' + a + ' -> ' + b + ', per second ' + speed.toFixed(2));
+        if (Math.abs(speed - 1) > 0.4) return { ok: false, text: 'وجدت ' + name[0] + '، لكن سرعته ' + speed.toFixed(1) + ' في الثانية، فلم أعرف وحدته.', model: old.model };
+        return { ok: true, value: Lab.time(b), model: old.model };
+      }
       var s = Lab.tenda('systemCfg').systemCfg;
       if (!s || s.runTime === undefined) return { ok: false, text: 'لا توجد runTime. الموجود: ' + Object.keys(s || {}).join(' ') };
       return { ok: true, value: Lab.time(s.runTime) };
