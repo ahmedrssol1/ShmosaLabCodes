@@ -5,12 +5,13 @@
 // is for), change (true when it alters the device, so the lab asks first), run(ENV).
 // run returns {ok:true, value:'...'} or {ok:false, text:'why'}.
 // list(ENV), for a blocking code: the list to choose from, [{mac, name, ip, blocked}], without this phone.
-// ENV: host, user, password, device, address, port, and in newer builds mac and want ('block', 'unblock').
+// ENV: host, user, password, device, address, port, server {url, user, password}, and in newer builds mac and want ('block', 'unblock').
 // A code whose step is 'فحص سريع' is the whole sign-in and quick check of its type; it returns the check's lines.
 // Lab: tenda(modules), tendaSet(module, value), deco(path, payload), c80(text, query), tplink(page),
 //      decoRaw(path, payload, plain) (whole answer; only in newer builds), onu(path, body), http(method, url, headers, body), time(seconds), log, sleep, secret, md5,
+//      keep(name, value), kept(name) (remembered on the phone for this router; only in newer builds),
 //      sha256, aesEncrypt(key, iv, text), aesDecrypt(key, iv, base64), progress.
-var CODES_VERSION = '44';
+var CODES_VERSION = '45';
 // Raised together with Codes.BUILD when the screens change, so an older app says that it needs a new build.
 var LAB_BUILD = 9;
 
@@ -363,7 +364,69 @@ function tr069(env) {
   };
 }
 
+// Makes the router report to the server in env.server, in one press; a server that is there already is replaced,
+// after its setting was kept on the phone. env.want 'off' takes it back. Known for the Archer family, whose block
+// CWMP_CONFIG was seen on a C80; the others are looked at only, until their fields are known.
+function serverLink(env) {
+  function no(text) { return { ok: false, text: text }; }
+  if (!env.server) return no('تحتاج هذه الخطوة تطبيق مختبر أحدث. لم يتغير شيء.');
+  var off = env.want === 'off', to = env.server;
+  if (!off && !/^https?:\/\/[^\s\/]+\S*$/i.test(to.url || '')) return no('اكتب رابط السيرفر مرة واحدة في «السيرفر» أسفل الصفحة. لم يتغير شيء.');
+  if (/deco|tenda/i.test(env.device)) {
+    var look = tr069(env);
+    return no('الكتابة غير معروفة بعد لهذا الراوتر، فلم يتغير شيء. أرسل تقريره لأضيفها.\n' + (look.value || look.text));
+  }
+  var base = 'http://' + env.host, page = Lab.http('GET', base + '/js/su/frame2.js', { 'Referer': base + '/' }).body || '';
+  var m = /\bCWMP_CONFIG_DATA_ID=(\d+)/.exec(page), block = m ? m[1] + '|1,0,0' : '';
+  var FIELDS = ['enable', 'acsURL', 'acsUsername', 'acsPassword', 'periodicInformEnable', 'periodicInformInterval'];
+  function read() {
+    var o = {};
+    Lab.c80(block).split(/\r?\n/).forEach(function (l) { var n = l.indexOf(' '); if (n > 0) o[l.slice(0, n)] = l.slice(n + 1).trim(); else if (l) o[l] = ''; });
+    if (o.acsPassword) Lab.secret(o.acsPassword);
+    return o;
+  }
+  // The router keeps spaces and percent signs percent-encoded.
+  function code(v) { return String(v || '').replace(/%/g, '%25').replace(/ /g, '%20'); }
+  function site(url) { return url.replace(/^([a-z]+:\/\/)(?:[^@\/]*@)?([^\/?#]+).*$/i, '$1$2'); }
+  Lab.progress(off ? 'يلغي الربط بالسيرفر' : 'يربط الراوتر بالسيرفر');
+  var now = block ? read() : {};
+  if (now.id !== block || !/^[01]$/.test(now.enable || '') || FIELDS.some(function (f) { return now[f] === undefined; })) return no('لم أجد إعداد TR-069 في هذا الراوتر، ولم يتغير شيء.');
+  var next = {}, mine = code(to.url), old = null;
+  try { old = JSON.parse(Lab.kept('acs') || 'null'); } catch (e) { }
+  if (off) {
+    // Only what the lab wrote is taken back.
+    if (!old || (now.acsURL !== old.wrote && now.acsURL !== mine)) return no('هذا الراوتر غير مربوط من هذا الهاتف، فلم يتغير شيء.' + (now.acsURL ? ' السيرفر المسجّل: ' + site(now.acsURL) : ''));
+    next = old.before;
+  } else {
+    next = { enable: '1', acsURL: mine, acsUsername: code(to.user), acsPassword: code(to.password), periodicInformEnable: '1', periodicInformInterval: '300' };
+    // A second press must not take the lab's own setting for the one before it.
+    if (!old || now.acsURL !== old.wrote) { old = { before: {} }; FIELDS.forEach(function (f) { old.before[f] = now[f]; }); }
+    old.wrote = mine;
+    Lab.keep('acs', JSON.stringify(old));
+  }
+  function same(s) { return FIELDS.every(function (f) { return s[f] === next[f]; }); }
+  var already = same(now), was = now.acsURL;
+  if (!already) {
+    var answer = '';
+    try { answer = Lab.c80(['id ' + block].concat(FIELDS.map(function (f) { return f + ' ' + next[f]; })).join('\r\n'), 'code=1&asyn=0').trim(); } catch (e) { answer = e.message; }
+    Lab.sleep(2000);
+    now = read();
+    Lab.log('SERVER wrote ' + (off ? 'old setting' : site(next.acsURL)) + ' -> ' + answer.slice(0, 5) + ', now enable ' + now.enable + ' url ' + site(now.acsURL || '') + ' every ' + now.periodicInformInterval);
+    if (!same(now)) return no('لم يقبل الراوتر الإعداد كاملاً (' + answer.slice(0, 5) + '). المسجّل الآن: ' + (now.acsURL ? site(now.acsURL) : 'لا يوجد سيرفر') + '. الخانات المختلفة: ' + FIELDS.filter(function (f) { return now[f] !== next[f]; }).join('، '));
+  }
+  if (off) {
+    Lab.keep('acs', null);
+    return { ok: true, value: 'أُلغي الربط، وعاد الإعداد القديم' + (now.acsURL ? ': ' + site(now.acsURL) : ': بلا سيرفر') + '. قرأت ذلك من الراوتر.' };
+  }
+  return { ok: true, value: 'تم الربط ✓ السيرفر: ' + site(now.acsURL) + '، ويرسل كل 5 دقائق. قرأت ذلك من الراوتر' + (already ? '، وكان كذلك قبل المحاولة.' : ' بعد الحفظ.') +
+    (!already && was && was !== now.acsURL ? '\nمُسح السيرفر السابق: ' + site(was) + '، وهو محفوظ لـ«إلغاء الربط».' : '') };
+}
+
 var CODES = [
+  {
+    id: 'server-link', step: 'الربط بالسيرفر', kind: 'router', devices: /archer|c80|deco|tenda/i, change: true,
+    run: function (env) { return serverLink(env); }
+  },
   {
     id: 'tr069-check', step: 'فحص TR-069', kind: 'router', devices: /archer|c80|deco|tenda/i, change: false,
     run: function (env) { return tr069(env); }
