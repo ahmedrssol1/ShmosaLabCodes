@@ -11,7 +11,7 @@
 //      decoRaw(path, payload, plain) (whole answer; only in newer builds), onu(path, body), http(method, url, headers, body), time(seconds), log, sleep, secret, md5,
 //      keep(name, value), kept(name) (remembered on the phone for this router; only in newer builds),
 //      sha256, aesEncrypt(key, iv, text), aesDecrypt(key, iv, base64), progress.
-var CODES_VERSION = '48';
+var CODES_VERSION = '49';
 // Raised together with Codes.BUILD when the screens change, so an older app says that it needs a new build.
 var LAB_BUILD = 9;
 
@@ -413,7 +413,7 @@ function decoAcs() {
     var a = Lab.decoRaw(DECO_CWMP, body, false) || {};
     return a.success === true || Number(a.error_code) === 0 ? 'ok' : String(a.errorcode || a.msg || a.error_code || 'رد غير مفهوم').slice(0, 60);
   }
-  // Its page sends all the fields back, not only the changed ones.
+  // What is not sent is erased, so all the fields go back, not only the changed ones.
   function all(v) { var o = {}; [last, v].forEach(function (x) { Object.keys(x).forEach(function (k) { o[k] = x[k]; }); }); return o; }
   return {
     f: { on: 'cwmp_enable', url: 'ACS_URL', user: 'ACS_Username', pass: 'ACS_Password', inform: 'inform_enable', every: 'inform_interval' },
@@ -423,10 +423,9 @@ function decoAcs() {
       last = d;
       return d;
     },
-    writes: [
-      function (v) { var o = all(v); o.operation = 'write'; return send(o); },
-      function (v) { return send({ operation: 'write', params: all(v) }); }
-    ],
+    whole: true,
+    // Always inside params: a Deco M4R answers "done" to fields beside the operation and erases its whole setting.
+    writes: [function (v) { return send({ operation: 'write', params: all(v) }); }],
     code: function (t) { return t; }
   };
 }
@@ -460,7 +459,7 @@ function serverLink(env) {
     return no('لم أجد إعداد TR-069 كما أعرفه في هذا الراوتر، ولم يتغير شيء.' + (acs && acs.why ? ' رد الراوتر: ' + acs.why : ''));
   }
   var KEYS = ['on', 'url', 'user', 'pass', 'inform', 'every'].map(function (k) { return f[k]; });
-  function learn(o) { if (o[f.pass]) Lab.secret(o[f.pass]); }
+  function learn(o) { Object.keys(o).forEach(function (k) { if ((k === f.pass || /password/i.test(k)) && typeof o[k] === 'string' && o[k]) Lab.secret(o[k]); }); }
   learn(raw);
   var next = {}, mine = acs.code(to.url), old = null;
   try { old = JSON.parse(Lab.kept('acs') || 'null'); } catch (e) { }
@@ -470,11 +469,13 @@ function serverLink(env) {
     KEYS.forEach(function (k) { next[k] = old.before[k] === undefined ? '' : old.before[k]; });
     // The interval was not shown before the link, so there is no old one to write.
     if (old.before[f.every] === undefined) delete next[f.every];
+    // The fields the link itself does not use come back too.
+    if (old.all) Object.keys(old.all).forEach(function (k) { if (KEYS.indexOf(k) < 0) next[k] = old.all[k]; });
   } else {
     next[f.on] = flag(raw[f.on], true); next[f.url] = mine; next[f.user] = acs.code(str(to.user)); next[f.pass] = acs.code(str(to.password));
     next[f.inform] = flag(raw[f.inform], true); next[f.every] = typeof raw[f.every] === 'number' ? 300 : '300';
     // A second press must not take the lab's own setting for the one before it.
-    if (!old || raw[f.url] !== old.wrote) { old = { before: {} }; KEYS.forEach(function (k) { old.before[k] = raw[k]; }); }
+    if (!old || raw[f.url] !== old.wrote) { old = { before: {} }; KEYS.forEach(function (k) { old.before[k] = raw[k]; }); if (acs.whole) old.all = raw; }
     old.wrote = mine;
     Lab.keep('acs', JSON.stringify(old));
   }
@@ -482,7 +483,8 @@ function serverLink(env) {
   function unseen(s) { return str(next[f.pass]) !== '' && (str(s[f.pass]) === '' || /^\*+$/.test(str(s[f.pass]))); }
   // A Deco M4R leaves the interval out while its periodic report is off.
   function noTime(s) { return next[f.every] !== undefined && s[f.every] === undefined; }
-  function wrong(s) { return KEYS.filter(function (k) { return k in next && str(s[k]) !== str(next[k]) && !(k === f.pass && unseen(s)) && !(k === f.every && noTime(s)); }); }
+  function hidden(s) { return Object.keys(next).filter(function (k) { return KEYS.indexOf(k) < 0 && s[k] === undefined && str(next[k]) !== ''; }); }
+  function wrong(s) { return Object.keys(next).filter(function (k) { return str(s[k]) !== str(next[k]) && !(k === f.pass && unseen(s)) && !(k === f.every && noTime(s)) && hidden(s).indexOf(k) < 0; }); }
   var now = raw, was = raw[f.url], already = !wrong(raw).length && !unseen(raw), said = [];
   for (var i = 0; !already && i < acs.writes.length && (i === 0 || wrong(now).length); i++) {
     var answer = '';
@@ -502,7 +504,9 @@ function serverLink(env) {
     if (bad.length && !(!isOn(next[f.on]) && !isOn(now[f.on]))) return no('لم يقبل الراوتر إرجاع الإعداد القديم (' + said.join('، ') + '). المسجّل الآن: ' + (now[f.url] ? site(now[f.url]) : 'لا يوجد سيرفر'));
     Lab.keep('acs', null);
     return { ok: true, value: 'أُلغي الربط' + (bad.length ? '، وتوقف TR-069. بقي في الراوتر من الإعداد السابق: ' + bad.join('، ') : '، وعاد الإعداد القديم' + (now[f.url] ? ': ' + site(now[f.url]) : ': بلا سيرفر')) + '. قرأت ذلك من الراوتر.' +
-      (old.before[f.user] && (!old.before[f.pass] || /^\*+$/.test(str(old.before[f.pass]))) ? '\nلم يكن الراوتر يعرض باسورد السيرفر القديم، فلم يرجع.' : '') };
+      (old.before[f.user] && (!old.before[f.pass] || /^\*+$/.test(str(old.before[f.pass]))) ? '\nلم يكن الراوتر يعرض باسورد السيرفر القديم، فلم يرجع.' : '') +
+      (hidden(now).length ? '\nلا يعرض الراوتر هذه الخانات بعد إرجاعها، فلم أتأكد منها: ' + hidden(now).join('، ') : '') +
+      (acs.whole && !old.all ? '\nتم الربط بكودات أقدم لم تحفظ باقي الخانات (STUN وMaxKeepPeriod)، فلم أرجعها.' : '') };
   }
   if (bad.length) return no('لم يقبل الراوتر الإعداد كاملاً (' + said.join('، ') + '). المسجّل الآن: ' + (now[f.url] ? site(now[f.url]) : 'لا يوجد سيرفر') + '. الخانات المختلفة: ' + bad.join('، '));
   return { ok: true, value: 'تم الربط ✓ السيرفر: ' + site(now[f.url]) + (noTime(now) ? '. ' : '، ويرسل كل 5 دقائق. ') + 'قرأت ذلك من الراوتر' + (already ? '، وكان كذلك قبل المحاولة.' : ' بعد الحفظ.') +
