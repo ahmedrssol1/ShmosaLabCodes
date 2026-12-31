@@ -1,0 +1,889 @@
+// Codes of the router lab (مختبر الراوترات). The lab downloads this file with «تحديث الكودات», so a
+// change here needs no new build. A code can reach only the device being tested, never the internet.
+//
+// Each code: id, step (its name in the quick check), kind 'router' or 'onu', devices (which types it
+// is for), change (true when it alters the device, so the lab asks first), run(ENV).
+// run returns {ok:true, value:'...'} or {ok:false, text:'why'}.
+// list(ENV), for a blocking code: the list to choose from, [{mac, name, ip, blocked}], without this phone.
+// ENV: host, user, password, device, address, port, and in newer builds mac and want ('block', 'unblock').
+// A code whose step is 'فحص سريع' is the whole sign-in and quick check of its type; it returns the check's lines.
+// Lab: tenda(modules), tendaSet(module, value), deco(path, payload), c80(text, query), tplink(page),
+//      decoRaw(path, payload, plain) (whole answer; only in newer builds), onu(path, body), http(method, url, headers, body), time(seconds), log, sleep, secret, md5,
+//      sha256, aesEncrypt(key, iv, text), aesDecrypt(key, iv, base64), progress.
+var CODES_VERSION = '41';
+// Raised together with Codes.BUILD when the screens change, so an older app says that it needs a new build.
+var LAB_BUILD = 9;
+
+// Remote management of the Archer C80 family, as its own administration page saves it: the block RMTHOST
+// with rule 0 (off), 1 (everyone) or 2 (one address), addr, port, enableHttps and httpsPort. The block's
+// number is taken from the router's own page and the block is checked before anything is written.
+function archerRemote(env, want) {
+  var base = 'http://' + env.host, page = Lab.http('GET', base + '/js/su/frame2.js', { 'Referer': base + '/' }).body || '';
+  function id(name) { var m = new RegExp('\\b' + name + '_DATA_ID=(\\d+)').exec(page); return m ? m[1] + '|1,0,0' : ''; }
+  function read(block) {
+    var o = {}, text = Lab.c80(block);
+    o.answer = text.slice(0, 5);
+    text.split(/\r?\n/).forEach(function (l) { var n = l.indexOf(' '); if (n > 0) o[l.slice(0, n)] = l.slice(n + 1).trim(); });
+    return o;
+  }
+  function no(text) { return { ok: false, text: text }; }
+  var block = id('RMTHOST'), now = block ? read(block) : {};
+  Lab.log('ARCHER REMOTE block ' + block + ' rule ' + now.rule + ' addr ' + now.addr + ' port ' + now.port + ' https ' + now.enableHttps + ' ' + now.httpsPort);
+  if (now.id !== block || !/^[012]$/.test(now.rule || '') || !/^\d+$/.test(now.port || '') || now.addr === undefined) return no('لم أجد إعداد الإدارة عن بعد في الراوتر، ولم يتغير شيء.');
+  function state(s) {
+    return s.rule === '0' ? 'مغلقة' : 'مفتوحة على المنفذ ' + s.port + (s.rule === '1' ? ' لكل العناوين' : ' للعنوان ' + s.addr + ' فقط');
+  }
+  if (want === 'read') return { ok: true, value: 'الإدارة عن بعد ' + state(now) };
+  var next = { rule: '0', addr: now.addr, port: now.port };
+  if (want === 'open') {
+    var port = String(env.port || '8080');
+    if (port !== '80' && !(Number(port) >= 1024 && Number(port) <= 65535)) return no('يقبل هذا الراوتر المنفذ 80 أو من 1024 إلى 65535. لم يتغير شيء.');
+    // Always for everyone, never for one address: that is rule 1 here, and the address then does not count.
+    next = { rule: '1', addr: now.addr, port: port };
+  }
+  function same(s) { return s.rule === next.rule && (next.rule === '0' || (s.port === next.port && (next.rule === '1' || s.addr === next.addr))); }
+  var already = same(now);
+  if (!already) {
+    Lab.progress(want === 'open' ? 'يفتح الإدارة عن بعد' : 'يغلق الإدارة عن بعد');
+    var lines = ['id ' + block, 'rule ' + next.rule, 'addr ' + next.addr, 'port ' + next.port];
+    if (now.enableHttps !== undefined) lines.push('enableHttps ' + now.enableHttps);
+    if (now.httpsPort !== undefined) lines.push('httpsPort ' + now.httpsPort);
+    // Sent once; what counts is what the router says afterwards.
+    var answer = '';
+    try { answer = Lab.c80(lines.join('\r\n'), 'code=1&asyn=0').trim(); } catch (e) { answer = e.message; }
+    Lab.log('ARCHER REMOTE wrote ' + lines.join(' ; ') + ' -> ' + answer.slice(0, 40));
+    Lab.sleep(2000);
+    now = read(block);
+    Lab.log('ARCHER REMOTE after: rule ' + now.rule + ' addr ' + now.addr + ' port ' + now.port);
+    if (!same(now)) return no('لم يقبل الراوتر التغيير (' + answer.slice(0, 5) + '). الإدارة عن بعد الآن ' + state(now) + '.');
+  }
+  var text = 'الإدارة عن بعد ' + state(now) + (already ? '، وكانت كذلك قبل المحاولة.' : '، وقرأت ذلك من الراوتر بعد الحفظ.');
+  if (want === 'open') {
+    var link = id('LINK_STATUS'), ip = '';
+    try { ip = link ? read(link).ip || '' : ''; } catch (e) { }
+    if (/^(?!0\.)\d+(\.\d+){3}$/.test(ip)) {
+      text += ' عنوانه من الخارج: http://' + ip + ':' + now.port;
+      if (/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/.test(ip)) text += ' (هذا عنوان داخلي من الشبكة الأعلى، فيُفتح منها فقط لا من الإنترنت)';
+    }
+  }
+  return { ok: true, value: text };
+}
+
+// Huawei Wi-Fi routers (seen on a WS5200, 10.0.2.19): the sign-in of the router's own page, a SCRAM
+// exchange that never sends the password, and its /api addresses. Three wrong passwords lock the
+// router, so one sign-in sends one proof only.
+function Huawei(env) {
+  var base = 'http://' + env.host, csrf = null, shape = 0, library = null, RSA = null, open = null;
+  var agent = 'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36';
+  function hex(bytes) { return bytes.map(function (b) { return ('0' + b.toString(16)).slice(-2); }).join(''); }
+  function unhex(t) { return (String(t).match(/../g) || []).map(function (x) { return parseInt(x, 16); }); }
+  function utf8(t) { return unescape(encodeURIComponent(t)).split('').map(function (c) { return c.charCodeAt(0); }); }
+  var K = [], H0 = [];
+  (function () {
+    function part(x) { return Math.floor((x - Math.floor(x)) * 4294967296) | 0; }
+    for (var n = 2; K.length < 64; n++) {
+      for (var d = 2, prime = true; d * d <= n; d++) if (n % d === 0) { prime = false; break; }
+      if (!prime) continue;
+      if (H0.length < 8) H0.push(part(Math.pow(n, 1 / 2)));
+      K.push(part(Math.pow(n, 1 / 3)));
+    }
+  })();
+  function sha(bytes) {
+    var m = bytes.slice(), len = bytes.length, h = H0.slice(), w = [], i, j;
+    m.push(128);
+    while (m.length % 64 !== 56) m.push(0);
+    m.push(0, 0, 0, Math.floor(len / 536870912), len >>> 21 & 255, len >>> 13 & 255, len >>> 5 & 255, len << 3 & 255);
+    function turn(x, n) { return x >>> n | x << 32 - n; }
+    for (i = 0; i < m.length; i += 64) {
+      var v = h.slice();
+      for (j = 0; j < 64; j++) {
+        if (j < 16) w[j] = m[i + j * 4] << 24 | m[i + j * 4 + 1] << 16 | m[i + j * 4 + 2] << 8 | m[i + j * 4 + 3];
+        else {
+          var a = w[j - 15], b = w[j - 2];
+          w[j] = (turn(b, 17) ^ turn(b, 19) ^ b >>> 10) + w[j - 7] + (turn(a, 7) ^ turn(a, 18) ^ a >>> 3) + w[j - 16] | 0;
+        }
+        var t = v[7] + (turn(v[4], 6) ^ turn(v[4], 11) ^ turn(v[4], 25)) + (v[4] & v[5] ^ ~v[4] & v[6]) + K[j] + w[j] | 0;
+        var u = (turn(v[0], 2) ^ turn(v[0], 13) ^ turn(v[0], 22)) + (v[0] & v[1] ^ v[0] & v[2] ^ v[1] & v[2]) | 0;
+        v = [t + u | 0, v[0], v[1], v[2], v[3] + t | 0, v[4], v[5], v[6]];
+      }
+      for (j = 0; j < 8; j++) h[j] = h[j] + v[j] | 0;
+    }
+    var out = [];
+    h.forEach(function (x) { out.push(x >>> 24, x >>> 16 & 255, x >>> 8 & 255, x & 255); });
+    return out;
+  }
+  function hmac(key, message) {
+    if (key.length > 64) key = sha(key);
+    var a = [], b = [];
+    for (var i = 0; i < 64; i++) { a.push((key[i] || 0) ^ 54); b.push((key[i] || 0) ^ 92); }
+    return sha(b.concat(sha(a.concat(message))));
+  }
+  function salted(password, salt, times) {
+    var u = hmac(password, salt.concat([0, 0, 0, 1])), out = u.slice();
+    for (var i = 1; i < times; i++) { u = hmac(password, u); for (var j = 0; j < 32; j++) out[j] ^= u[j]; }
+    return out;
+  }
+  // The page's library takes the message first and the key second, so "Client Key" is the key here.
+  function proof(password, salt, times, message) {
+    var sp = salted(utf8(password), unhex(salt), times), client = hmac(utf8('Client Key'), sp);
+    var sign = hmac(utf8(message), sha(client));
+    return hex(client.map(function (x, i) { return x ^ sign[i]; }));
+  }
+  function read(r) {
+    var t = String(r.body || '').replace(/^\s*while\s*\(1\);\s*\/\*/, '').replace(/\*\/\s*$/, '');
+    try { return JSON.parse(t); } catch (e) { return null; }
+  }
+  function keep(o) { if (o && o.csrf_param && o.csrf_token) csrf = { csrf_param: o.csrf_param, csrf_token: o.csrf_token }; return o; }
+  // Whatever looks like a key or a password is hidden from the log before anything is copied.
+  function hide(o) {
+    if (o && typeof o === 'object') Object.keys(o).forEach(function (k) {
+      if (typeof o[k] === 'string' && /key|pass|psk|secret|pwd/i.test(k) && o[k].length >= 4) Lab.secret(o[k]);
+      else hide(o[k]);
+    });
+    return o;
+  }
+  var me = {
+    page: function (path) { return Lab.http('GET', base + path, { 'User-Agent': agent, 'Referer': base + '/small/html/home.html' }); },
+    get: function (path) {
+      var r = me.page('/api/' + path), o = read(r);
+      if (r.code !== 200 || o === null) return { missing: r.code };
+      return hide(o);
+    },
+    post: function (path, data) {
+      var body = shape ? { csrf: csrf, action: 'update', data: data } : { csrf: csrf, data: data };
+      var r = Lab.http('POST', base + '/api/' + path, { 'User-Agent': agent, 'Content-Type': 'application/json;charset=UTF-8', 'X-Requested-With': 'XMLHttpRequest', 'Referer': base + '/small/html/index.html' }, body);
+      return { code: r.code, o: keep(read(r)) || {} };
+    },
+    // A change, as the page sends it: the action beside the data. An old token is refused with errcode 1
+    // before anything is done, and the answer brings a new one.
+    send: function (path, data, action) {
+      for (var i = 0, r; i < 3; i++) {
+        r = Lab.http('POST', base + '/api/' + path, { 'User-Agent': agent, 'Content-Type': 'application/json; charset=utf-8', '_ResponseFormat': 'JSON', 'X-Requested-With': 'XMLHttpRequest', 'Referer': base + '/html/index.html' }, { data: data, action: action, csrf: csrf });
+        r = { code: r.code, o: keep(read(r)) || {} };
+        if (r.o.errcode !== 1) break;
+      }
+      return r;
+    },
+    // The address of the phone that is asking, or '' when the router does not say it.
+    phone: function () {
+      var found = '';
+      ['system/getmacaddress', 'ntwk/getmacaddress', 'app/getmacaddress', 'device/getmacaddress'].some(function (p) {
+        var o = me.get(p), m = String(o && (o.macaddress || o.MACAddress) || '').toUpperCase().replace(/-/g, ':');
+        if (/^([0-9A-F]{2}:){5}[0-9A-F]{2}$/.test(m)) found = m;
+        return found;
+      });
+      return found;
+    },
+    library: function () { return RSA && library && library.SCRAM ? library : null; },
+    random: function (n) { for (var t = ''; n > 0; n--) t += ('0' + Math.floor(Math.random() * 256).toString(16)).slice(-2); return t; },
+    // The page's own lock: base64, then RSA in pieces of 214, each as long as the key.
+    lock: function (t) {
+      var key = new RSA(), b = btoa(t), out = '';
+      key.setPublic(open.rsan, open.rsae);
+      for (var i = 0; i < b.length; i += 214) {
+        for (var n = 0, x = ''; n < 50 && x.length !== open.rsan.length; n++) x = String(key.encryptOAEP(b.substr(i, 214)));
+        if (x.length !== open.rsan.length) throw new Error('لم يعمل قفل المفتاح');
+        out += x;
+      }
+      return out;
+    },
+    // The Wi-Fi key, asked for as the page does (system/pwd): { key, said }. Both nonces go locked, and the
+    // answer opens only with them.
+    wifiKey: function () {
+      var out = { key: '', said: [] }, keys = [], lib = me.library();
+      if (!lib) { out.said.push('لم تعمل مكتبة التشفير في الراوتر'); return out; }
+      ['2gwifi', '5gwifi'].forEach(function (kind) {
+        try {
+          var a = me.random(32), b = me.random(32), r = me.send('system/pwd', { module: kind, nonce: me.lock(a + b) }, 'update'), o = r.o;
+          if (o.err !== 0 || !o.pwd) { out.said.push(kind + ': err=' + o.err + ' errcode=' + o.errcode + ' ' + Object.keys(o).filter(function (x) { return !/^csrf/.test(x); }).join(',')); return; }
+          var hex = lib.enc.Hex, scram = lib.SCRAM(), key = scram.saltedPassword(a, hex.parse(b), Number(o.iter)).toString();
+          var good = scram.signature(hex.parse(o.pwd), hex.parse(key.substring(48, 64))).toString() === o.hash;
+          var open = lib.AES.decrypt(lib.enc.Base64.stringify(hex.parse(o.pwd)), hex.parse(key.substring(0, 32)), { iv: hex.parse(key.substring(32, 64)), mode: lib.mode.CBC, padding: lib.pad.Pkcs7 }).toString(lib.enc.Latin1);
+          Lab.secret(open);
+          if (good && open && keys.indexOf(open) < 0) keys.push(open);
+          out.said.push(kind + ': ' + (good && open ? '✓ قُرئ، طوله ' + open.length : '✗ لم يُفتح'));
+        } catch (e) { out.said.push(kind + ': ' + String(e && e.message || e).slice(0, 120)); }
+      });
+      out.key = keys.join('، ');
+      return out;
+    },
+    proof: proof,
+    // Returns '' when signed in, and otherwise why not.
+    login: function () {
+      if (!env.password) return 'اكتب كلمة مرور هواوي أولاً.';
+      var info = me.get('system/deviceinfo');
+      me.info = info;
+      if (!info.custinfo) return 'هذا ليس راوتر هواوي (لم يرد كما ترد راوترات هواوي)، فلم أرسل شيئاً.';
+      var html = me.page('/small/html/index.html').body;
+      function meta(n) { var m = new RegExp('name="' + n + '"\\s+content="([^"]+)"').exec(html); return m && m[1]; }
+      csrf = { csrf_param: meta('csrf_param'), csrf_token: meta('csrf_token') };
+      if (!csrf.csrf_token) return 'لم أجد رمز صفحة الدخول، فلم أرسل شيئاً.';
+      try {
+        var src = /src="([^"]*cat_enc\.js[^"]*)"/.exec(html);
+        if (src) {
+          // Two helpers that the page keeps outside the library (js/main.js); its lock needs them.
+          var helpers = 'function hextorstr(h){var s="";for(var i=0;i<h.length-1;i+=2)s+=String.fromCharCode(parseInt(h.substr(i,2),16));return s}' +
+            'function rstrtohex(s){var r="";for(var i=0;i<s.length;i++)r+=("0"+s.charCodeAt(i).toString(16)).slice(-2);return r}\n';
+          var all = new Function(helpers + me.page(src[1].replace(/ /g, '%20')).body + '\n;return [typeof CryptoJS === "undefined" ? null : CryptoJS, typeof RSAKey === "undefined" ? null : RSAKey];')();
+          library = all[0];
+          RSA = all[1];
+        }
+      } catch (e) { Lab.log('HUAWEI library: ' + (e && e.message || e)); }
+      var first = '', n = null, seen = [];
+      for (var i = 0; i < 32; i++) first += ('0' + Math.floor(Math.random() * 256).toString(16)).slice(-2);
+      // This step asks for the salt only and does not count as a try.
+      for (var t = 0; t < 4 && !n; t++) {
+        shape = t % 2;
+        var a = me.post('system/user_login_nonce', { username: env.user || 'admin', firstnonce: first });
+        seen.push(a.code + ' err=' + a.o.err + ' errcode=' + a.o.errcode + ' ' + (a.o.errorCategory || ''));
+        if (a.o.salt && a.o.servernonce && a.o.iterations) n = a.o;
+        else if (a.o.waitTime) return 'الراوتر مقفل بعد محاولات خاطئة. انتظر ' + a.o.waitTime + ' دقيقة ثم أعد المحاولة.';
+        else if (a.o.errcode === 1) t--, seen.length > 6 && (t = 4);
+      }
+      if (!n) return 'لم يبدأ الراوتر الدخول، ولم تُحسب محاولة: ' + seen.join(' | ');
+      var message = first + ',' + n.servernonce + ',' + n.servernonce, answer = proof(env.password, n.salt, Number(n.iterations), message), same = 'بلا مكتبة';
+      if (library && library.SCRAM) try {
+        var theirs = library.SCRAM({ keySize: 8 }).clientProof(env.password, library.enc.Hex.parse(n.salt), Number(n.iterations), message);
+        same = theirs === answer ? 'مطابق' : 'مختلف';
+        if (/^[0-9a-f]{64}$/.test(theirs)) answer = theirs;
+      } catch (e) { same = 'المكتبة: ' + (e && e.message || e); }
+      Lab.log('HUAWEI proof: ' + same + ', iterations ' + n.iterations + ', shape ' + shape);
+      var b = me.post('system/user_login_proof', { clientproof: answer, finalnonce: n.servernonce });
+      if (b.o.err === 0) { open = b.o; return ''; }
+      if (b.o.waitTime) return 'الراوتر مقفل بعد محاولات خاطئة. انتظر ' + b.o.waitTime + ' دقيقة.';
+      if (b.o.errorCategory === 'user_pass_err') return 'كلمة المرور غير صحيحة. المحاولات المتبقية: ' + (b.o.count === undefined ? '؟' : 3 - b.o.count) + '. لا تعد المحاولة قبل أن تتأكد منها.';
+      return 'لم يقبل الراوتر الدخول: ' + b.code + ' err=' + b.o.err + ' errcode=' + b.o.errcode + ' ' + (b.o.errorCategory || '');
+    },
+    logout: function () { try { me.post('system/user_logout', {}); } catch (e) { } }
+  };
+  return me;
+}
+
+var CODES = [
+  {
+    // Block 23 counts the router's clock ticks. On an Archer C6 there are 60 in a second (300 in 5 seconds,
+    // 18300 in 5 minutes), so the speed is measured over a while instead of being taken for seconds.
+    id: 'archer-uptime', step: 'مدة تشغيل الجهاز', kind: 'router', devices: /archer|c80/i, change: false,
+    run: function () {
+      function read() { var m = /^upTime\s+(\d+)\s*$/m.exec(Lab.c80('23|1,0,0')); return m ? [Number(m[1]), Date.now()] : null; }
+      var a = read();
+      if (!a) return { ok: false, text: 'لا توجد upTime في هذا الراوتر.' };
+      Lab.progress('يقيس سرعة عداد الراوتر (30 ثانية)');
+      // The app cuts a single sleep to 10 seconds, and the counter moves once a second only.
+      for (var i = 0; i < 3; i++) Lab.sleep(10000);
+      var b = read(), speed = b ? (b[0] - a[0]) / ((b[1] - a[1]) / 1000) : 0;
+      Lab.log('ARCHER uptime ' + a[0] + ' -> ' + (b && b[0]) + ', per second ' + speed.toFixed(2));
+      if (speed <= 0) return { ok: false, text: 'لم يتحرك عداد الراوتر، فلم أعرف وحدته.' };
+      var unit = [1, 10, 50, 60, 100, 1000].sort(function (x, y) { return Math.abs(Math.log(speed / x)) - Math.abs(Math.log(speed / y)); })[0];
+      if (Math.abs(speed / unit - 1) > 0.09) return { ok: false, text: 'سرعة العداد غير مفهومة: ' + speed.toFixed(1) + ' في الثانية.' };
+      return { ok: true, value: Lab.time(b[0] / unit) + ' (العداد ' + unit + ' في الثانية)' };
+    }
+  },
+  {
+    // The Archer's own firmware page: "check" asks the router to search and then reads block 66. What it
+    // finds is offered in a window; only its button sends "download", which the router follows by
+    // installing and restarting by itself. That order is sent once and never repeated.
+    id: 'archer-update', step: 'التحديث', kind: 'router', devices: /archer|c80/i, change: false,
+    run: function (env) {
+      function parse(text) {
+        var o = {};
+        text.split(/\r?\n/).forEach(function (l) { var n = l.indexOf(' '); if (n > 0) o[l.slice(0, n)] = decodeURIComponent(l.slice(n + 1).trim().replace(/%(?![0-9a-f]{2})/gi, '%25')); });
+        return o;
+      }
+      function read(id) { return parse(Lab.c80(id + '|1,0,0')); }
+      function short(v) { return String(v || '؟').split(' ')[0]; }
+      // The router tells its version without a sign-in, so this still works after it restarts.
+      function version() {
+        try {
+          var base = 'http://' + env.host, r = Lab.http('POST', base + '/?code=2&asyn=1', { 'Referer': base + '/', 'Content-Type': 'text/plain' }, '0|1,0,0');
+          return r.code === 200 ? parse(r.body).softVer || '' : '';
+        } catch (e) { return ''; }
+      }
+      var want = String(env.want || ''), now = read(0).softVer || '', f = {};
+      if (want.indexOf('install ') === 0) return install(want.slice(8));
+      Lab.progress('يطلب من الراوتر البحث عن تحديث');
+      var asked = Lab.c80('main cloud -fw_checkFwVersion', 'code=0&asyn=0').trim();
+      Lab.log('ARCHER check answer ' + asked.slice(0, 60));
+      if (asked.slice(0, 5) !== '00000') return { ok: false, text: 'لم يقبل الراوتر البحث (' + asked.slice(0, 5) + ')، ولم يُثبَّت شيء. تأكد أن الإنترنت يعمل فيه.' };
+      for (var i = 0; i < 5; i++) { Lab.sleep(2000); f = read(66); }
+      Lab.log('ARCHER now ' + now + ', known ' + f.version + ', latestFlag ' + f.latestFlag + ', status ' + f.status);
+      if (f.latestFlag === '1' || (f.version && f.version === now)) return { ok: true, value: 'لا يوجد تحديث: بحث الراوتر ونسخته هي الأحدث (' + short(now) + ').' };
+      if (!f.version || !now) return { ok: false, text: 'لم تُعرف نتيجة البحث، ولم يُثبَّت شيء. الحالة: ' + f.status };
+      var notes = String(f.releaseLog || '').replace(/<br\s*\/?>|\\n/gi, '\n').replace(/<[^>]*>/g, '').replace(/\n{2,}/g, '\n').trim().slice(0, 700);
+      return {
+        ok: true,
+        value: 'يوجد تحديث: نسخة الراوتر ' + short(now) + '، والجديدة ' + short(f.version) + (f.releaseDate ? ' (' + f.releaseDate + ')' : '') + '. لم يُثبَّت شيء بعد.' +
+          (env.build >= 5 ? '' : ' لتثبيته من هنا ثبّت تطبيق المختبر الجديد.'),
+        offer: {
+          title: 'يوجد تحديث للراوتر', button: 'تحديث', want: 'install ' + f.version,
+          text: 'النسخة الحالية: ' + short(now) + '\nالنسخة الجديدة: ' + short(f.version) + (f.releaseDate ? ' (' + f.releaseDate + ')' : '') +
+            '\n\n• ينقطع الإنترنت والواي فاي بضع دقائق.\n• لا تفصل الكهرباء عن الراوتر حتى يعود.' +
+            (/irreversible|cannot downgrade/i.test(notes) ? '\n• لا يمكن الرجوع إلى النسخة القديمة بعده.' : '') +
+            (notes ? '\n\nما كتبته الشركة:\n' + notes : '')
+        }
+      };
+
+      function install(chosen) {
+        var KEEP = ' لا تفصل الكهرباء عن الراوتر.';
+        function no(text) { return { ok: false, text: text }; }
+        if (now && now === chosen) return { ok: true, value: 'لا يوجد تحديث: الراوتر على النسخة ' + short(now) + ' أصلاً.' };
+        var s = read(66);
+        if (!now || s.version !== chosen) return no('تغيّرت النسخة المعروضة منذ البحث، فلم يُثبَّت شيء. ابحث من جديد.');
+        var legal = read(65).legality;
+        if (legal !== '0') return no('لا يسمح الراوتر بالتحديث من الإنترنت (' + legal + ')، ولم يُثبَّت شيء.');
+        var before = s.status, start = Date.now(), sent = '', silent = 0, state = 'download', last = '';
+        function passed() { return Date.now() - start; }
+        Lab.progress('يطلب من الراوتر تنزيل النسخة ' + short(chosen));
+        try { sent = Lab.c80('main cloud -fw_downloadFw', 'code=0&asyn=0').trim(); } catch (e) { sent = 'no answer: ' + e.message; }
+        Lab.log('ARCHER download answer ' + sent.slice(0, 80));
+        // Without an answer the order may still have arrived, so the router is watched and not asked again.
+        if (/^\d{5}/.test(sent) && sent.slice(0, 5) !== '00000') return no('رفض الراوتر تنزيل التحديث (' + sent.slice(0, 5) + ')، ولم يُثبَّت شيء.');
+        while (state === 'download') {
+          Lab.sleep(2000);
+          try { s = read(66); silent = 0; } catch (e) { s = {}; silent++; }
+          if (s.status !== undefined && s.status !== last) Lab.log('ARCHER status ' + s.status + ' progress ' + s.progress + ' at ' + Math.round(passed() / 1000) + ' s');
+          if (s.status !== undefined) last = s.status;
+          // A failure left from an earlier try can still be shown in the first seconds.
+          var old = s.status === before && passed() < 15000;
+          if ((s.status === '20002' || s.status === '20003') && !old) return no('فشل تنزيل التحديث (' + s.status + ')، ولم يُثبَّت شيء. تأكد من الإنترنت في الراوتر ثم أعد المحاولة.');
+          if (s.status === '20006' && !old) return no('نُزّل التحديث لكن الراوتر لم يثبّته (20006).');
+          if (((s.status === '5' || s.status === '20007') && !old) || (s.progress === '100' && passed() > 6000) || silent >= 4) state = 'install';
+          else if (passed() > 6 * 60000) return no('لم ينتهِ التنزيل خلال 6 دقائق، وقد يكمل الراوتر وحده.' + KEEP + ' بعد دقائق اضغط «فحص سريع» ثم ابحث من جديد.');
+          else Lab.progress('ينزّل الراوتر التحديث' + (Number(s.progress) > 0 ? ': ' + s.progress + '%' : '…') + KEEP);
+        }
+        var from = Date.now(), away = false, seen = '', back = 0;
+        while (Date.now() - from < 7 * 60000) {
+          Lab.progress((away ? 'الراوتر يعيد التشغيل، انتظر عودته.' : 'يثبّت الراوتر التحديث.') + KEEP);
+          Lab.sleep(4000);
+          seen = version();
+          if (!seen) { away = true; back = 0; continue; }
+          if (seen === chosen || (short(seen) === short(chosen) && seen !== now)) {
+            Lab.log('ARCHER version now ' + seen + ' after ' + Math.round(passed() / 1000) + ' s');
+            return { ok: true, value: 'تم تثبيت التحديث: كانت النسخة ' + short(now) + ' وأصبحت ' + short(seen) + '، وقرأتها من الراوتر بعد عودته.' };
+          }
+          if (!away) {
+            try { s = read(66); } catch (e) { s = {}; }
+            if (s.status === '20006') return no('لم يستطع الراوتر تثبيت التحديث (20006)، وبقي على النسخة ' + short(seen) + '.');
+          } else if (++back >= 8) break;
+        }
+        Lab.log('ARCHER end: version ' + (seen || 'no answer') + ', last status ' + last + ', away ' + away);
+        if (!seen) return no('لم يصل الهاتف إلى الراوتر بعد التثبيت.' + KEEP + ' تأكد أن الهاتف على شبكته، ثم أعد البحث عن تحديث.');
+        return no('ما زال الراوتر على النسخة ' + short(seen) + ' بعد المحاولة.' + KEEP + ' انتظر خمس دقائق ثم أعد البحث.');
+      }
+    }
+  },
+  {
+    id: 'archer-remote', step: 'الإدارة عن بعد', kind: 'router', devices: /archer|c80/i, change: true,
+    run: function (env) { return archerRemote(env, /^(read|close)$/.test(env.want) ? env.want : 'open'); }
+  },
+  {
+    id: 'archer-remote-close', step: 'إغلاق الإدارة عن بعد', kind: 'router', devices: /archer|c80/i, change: true,
+    run: function (env) { return archerRemote(env, 'close'); }
+  },
+  {
+    // The whole sign-in and quick check of a Huawei, written like the lab's own check: the main app has no
+    // code for this type. Proven on a WS5200 but for the Wi-Fi key.
+    id: 'huawei-read', step: 'فحص سريع', kind: 'router', devices: /huawei/i, change: false,
+    run: function (env) {
+      Lab.progress('يدخل إلى هواوي');
+      var h = Huawei(env), why = h.login(), lines = [];
+      if (why) return { ok: false, text: why };
+      function add(name, value, bad) { lines.push(value || value === 0 ? '✓ ' + name + ': ' + value : '✗ ' + name + (bad ? ': ' + bad : '')); }
+      add('نوع الراوتر', 'Huawei ' + h.info.custinfo.CustDeviceName.replace(/-\d+$/, ''));
+      add('الدخول', 'تم');
+      try {
+        Lab.progress('يقرأ الأجهزة والشبكة');
+        var hosts = h.get('system/HostInfo'), wifi = h.get('ntwk/WlanGuideBasic?type=notshowpassall'), rules = h.get('ntwk/timecontrol'), up = h.get('system/deviceinfo').UpTime;
+        var held = {}, names = [];
+        // The lab's own block: a rule that leaves one minute a day (see huawei-block).
+        if (Array.isArray(rules)) rules.forEach(function (r) {
+          if (r.DailyFrom === '04:00' && r.DailyTo === '04:01' && (r.Enable === true || Number(r.Enable) === 1)) (r.Devices || []).forEach(function (d, i) {
+            held[String(d.MACAddress).toUpperCase()] = 1;
+            names.push(((r.DeviceNames || [])[i] || {}).HostName || d.MACAddress);
+          });
+        });
+        add('عدد المتصلين', Array.isArray(hosts) ? hosts.filter(function (x) { return (x.Active === true || x.Active === 1) && !held[String(x.MACAddress).toUpperCase()]; }).length : null);
+        add('المحظورون', Array.isArray(rules) ? (names.length ? names.length + ' (' + names.join('، ') + ')' : 'لا أحد') : null);
+        var nets = (wifi.WifiConfig || []).map(function (w) { return w.WifiSsid; }).filter(function (x, i, a) { return x && a.indexOf(x) === i; });
+        add('اسم الشبكة', nets.join('، '));
+        Lab.progress('يقرأ رمز الشبكة');
+        var k = h.wifiKey();
+        // Shown on the screen only: the lab hides it wherever it is saved or copied.
+        add('رمز الشبكة', k.key, k.said.join('، '));
+        add('مدة تشغيل الجهاز', up === undefined ? null : Lab.time(up));
+      } finally { h.logout(); }
+      var good = lines.filter(function (x) { return x.charAt(0) === '✓'; }).length;
+      return { ok: true, value: 'نجح ' + good + ' من ' + lines.length + '\n' + lines.join('\n') };
+    }
+  },
+  {
+    // Blocks through the router's own Parental Control time rule (ntwk/timecontrol): a device in a rule
+    // reaches the internet only in the rule's time, and stays on the Wi-Fi. The rule here allows one
+    // minute a day, 04:00 to 04:01, because the router takes no rule without a time. Rules made by the
+    // user are never changed.
+    id: 'huawei-block', step: 'الحظر', kind: 'router', devices: /huawei/i, change: true,
+    list: function (env) { return this.run(env, true); },
+    run: function (env, listOnly) {
+      var FROM = '04:00', TO = '04:01', RULES = 'ntwk/timecontrol', one = /^([0-9A-F]{2}:){5}[0-9A-F]{2}$/;
+      var DAYS = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+      function no(t) { if (listOnly) throw new Error(t); return { ok: false, text: t }; }
+      function norm(m) { return String(m || '').toUpperCase().replace(/-/g, ':'); }
+      var h = Huawei(env), why = h.login();
+      if (why) return no(why);
+      try {
+        Lab.progress('يقرأ الأجهزة وقواعد الوقت');
+        var hosts = h.get('system/HostInfo'), rules = h.get(RULES);
+        if (!Array.isArray(hosts) || !Array.isArray(rules)) return no('لم تُقرأ الأجهزة أو قواعد الوقت، ولم يتغير شيء.');
+        function macsOf(r) { return (r.Devices || []).map(function (d) { return norm(d.MACAddress); }); }
+        function ours(r, mac) { var m = macsOf(r); return m.length === 1 && m[0] === mac && r.DailyFrom === FROM && r.DailyTo === TO; }
+        function works(r) { return r.Enable === true || Number(r.Enable) === 1; }
+        function blocked(mac) { return rules.some(function (r) { return ours(r, mac) && works(r); }); }
+        var me = h.phone();
+        var devices = hosts.filter(function (x) { return one.test(norm(x.MACAddress)) && (x.Active === true || x.Active === 1 || blocked(norm(x.MACAddress))); })
+          .map(function (x) { return { mac: norm(x.MACAddress), name: String(x.ActualName || x.HostName || '').trim() || 'جهاز ينتهي بـ ' + norm(x.MACAddress).slice(-5), ip: x.IPAddress || '' }; });
+        rules.forEach(function (r) { macsOf(r).forEach(function (m, i) {
+          if (ours(r, m) && !devices.some(function (d) { return d.mac === m; })) devices.push({ mac: m, name: ((r.DeviceNames || [])[i] || {}).HostName || m, ip: '' });
+        }); });
+        if (listOnly) return devices.filter(function (d) { return d.mac !== me; }).map(function (d) {
+          return { mac: d.mac, name: d.name + (me ? '' : ' (تأكد أنه ليس هاتفك)'), ip: d.ip, blocked: blocked(d.mac) };
+        });
+        if (!env.mac) return no('اختر الجهاز من «الأجهزة المتصلة والحظر». لم يتغير شيء.');
+        var mac = norm(env.mac), d = devices.filter(function (x) { return x.mac === mac; })[0];
+        if (!d) return no('لم أجد هذا الجهاز في الراوتر الآن. لم يتغير شيء.');
+        var want = env.want || (blocked(mac) ? 'unblock' : 'block');
+        function until(test) {
+          for (var i = 0; i < 5; i++) {
+            Lab.sleep(i ? 2000 : 700);
+            var now = h.get(RULES);
+            if (Array.isArray(now)) { rules = now; if (test()) return true; }
+          }
+          return false;
+        }
+        function said(r) { return 'رد الراوتر: ' + r.code + ' errcode=' + r.o.errcode + ' ' + JSON.stringify(r.o).replace(/"csrf_\w+":"[^"]*",?/g, '').slice(0, 200); }
+        function drop() {
+          var last = null;
+          rules.filter(function (r) { return ours(r, mac); }).forEach(function (r) { last = h.send(RULES, r, 'delete'); });
+          return until(function () { return !rules.some(function (r) { return ours(r, mac); }); }) ? null : last;
+        }
+        if (want === 'unblock') {
+          if (!rules.some(function (r) { return ours(r, mac); })) return { ok: true, value: d.name + ' غير محظور من المختبر أصلاً.' };
+          Lab.progress('يلغي الحظر');
+          var left = drop();
+          return left ? no('لم يؤكد الراوتر إلغاء حظر ' + d.name + '. ' + said(left)) : { ok: true, value: 'أُلغي حظر ' + d.name + ' والتأكيد من الراوتر. هل عاد إليه الإنترنت؟' };
+        }
+        if (mac === me) return no('هذا هو هاتفك نفسه، فلم يُحظر. اختر جهازاً آخر.');
+        if (blocked(mac)) return { ok: true, value: d.name + ' محظور أصلاً. هل الإنترنت مقطوع عنه؟' };
+        if (rules.some(function (r) { return !ours(r, mac) && macsOf(r).indexOf(mac) >= 0; })) return no('لهذا الجهاز قاعدة وقت أضفتها أنت في «الرقابة الأبوية»، فلن أغيّرها. لم يتغير شيء.');
+        if (rules.some(function (r) { return ours(r, mac); }) && drop()) return no('بقيت قاعدة سابقة لهذا الجهاز ولم تُحذف. أعد المحاولة.');
+        Lab.progress('يحظر ' + d.name);
+        var rule = { ID: '', Enable: 1, TimeMode: 0, DailyFrom: FROM, DailyTo: TO, Devices: [{ MACAddress: mac }], DeviceNames: [{ HostName: d.name }] };
+        DAYS.forEach(function (day) { rule[day + 'enable'] = true; });
+        var r = h.send(RULES, rule, 'create');
+        if (!until(function () { return blocked(mac); })) {
+          var half = rules.filter(function (x) { return macsOf(x).indexOf(mac) >= 0; });
+          Lab.log('HUAWEI RULE NOW ' + JSON.stringify(half).slice(0, 900));
+          half.forEach(function (x) { h.send(RULES, x, 'delete'); });
+          return no('لم يؤكد الراوتر الحظر. ' + (half.length ? 'حُذفت القاعدة التي لم تُحفظ كما يجب. ' : 'لم تُحفظ أي قاعدة. ') + said(r) + '. انسخ «تقرير كامل لهذا الراوتر» والصقه في المحادثة.');
+        }
+        return { ok: true, value: 'قُطع الإنترنت عن ' + d.name + (d.ip ? ' (' + d.ip + ')' : '') + ' والتأكيد من الراوتر، ويبقى متصلاً بالواي فاي. افتح صفحة على ذلك الجهاز: هل انقطع عنه الإنترنت؟' };
+      } finally { h.logout(); }
+    }
+  },
+  {
+    // The restart button on the router's own home page (home.js) sends service/reboot.cgi with the token
+    // alone, no data. The result is told by the router going away, or by its running time starting again.
+    id: 'huawei-restart', step: 'إعادة تشغيل', kind: 'router', devices: /huawei/i, change: true,
+    run: function (env) {
+      var h = Huawei(env), why = h.login(), before = null, r = null, cut = '';
+      if (why) return { ok: false, text: why };
+      function up() { try { var n = Number(h.get('system/deviceinfo').UpTime); return isNaN(n) ? null : n; } catch (e) { return -1; } }
+      before = up();
+      Lab.progress('يرسل أمر إعادة التشغيل');
+      try { r = h.send('service/reboot.cgi'); } catch (e) { cut = String(e && e.message || e); }
+      if (r && (r.code !== 200 || (r.o.errcode && r.o.errcode !== 0) || (r.o.err && r.o.err !== 0))) {
+        h.logout();
+        return { ok: false, text: 'لم يقبل الراوتر أمر إعادة التشغيل، ولم يتغير شيء: ' + r.code + ' errcode=' + r.o.errcode + ' err=' + r.o.err };
+      }
+      Lab.progress('ينتظر حتى ينطفئ الراوتر');
+      for (var i = 0; i < 20; i++) {
+        Lab.sleep(3000);
+        var now = up();
+        if (now === -1 || (now !== null && before > 0 && now < before)) return { ok: true, value: 'أعاد الراوتر التشغيل. انتظر نحو دقيقتين حتى يعود الواي فاي.' };
+      }
+      h.logout();
+      return { ok: false, text: 'وصل الأمر إلى الراوتر' + (cut ? ' وانقطع الرد (' + cut + ')' : '') + '، لكنه لم يُعد التشغيل خلال دقيقة.' };
+    }
+  },
+  {
+    // Asks the router to look for a new version, as its own page does (devices.js: onlineupg, action check).
+    // Nothing is installed. The page installs with the same address: action 'update', { UpdateAction: 2,
+    // DevId: the DevId of onlinestate }; never tried, no new version was there. The page's update code, and its addresses, go to the log for the next steps.
+    id: 'huawei-update', step: 'التحديث', kind: 'router', devices: /huawei/i, change: false,
+    run: function (env) {
+      var h = Huawei(env), why = h.login();
+      if (why) return { ok: false, text: why };
+      function text(path) { try { var r = h.page(path); return r.code === 200 ? r.body : ''; } catch (e) { return ''; } }
+      try {
+        Lab.progress('يقرأ صفحة التحديث في الراوتر');
+        var map = text('/js/api.js'), routes = text('/router/router.js'), page = text('/views/upgrade/upgrade.js');
+        function address(name) { var m = map.match(new RegExp('\\b' + name + '["\']?\\s*:\\s*["\']([^"\']+)["\']')); return m ? m[1].replace(/^\/?(api\/)?/, '') : ''; }
+        var at = address('onlineupg'), state = address('onlinestate'), said = [];
+        var now = h.get('system/deviceinfo').SoftwareVersion || '';
+        if (at) {
+          Lab.progress('يطلب من الراوتر البحث عن تحديث');
+          var r = h.send(at, { UpdateAction: 1, DevId: 'all' }, 'check');
+          said.push('طلب البحث: ' + r.code + ' errcode=' + r.o.errcode);
+        }
+        var o = {};
+        for (var i = 0; state && i < 8; i++) {
+          Lab.sleep(3000);
+          o = h.get(state);
+          if ((o.UpdateState === 17 && i > 1) || o.UpdateState === 18 || o.missing) break;
+        }
+        // What the page does with each address, short pieces around every use.
+        var seen = [], from = 0, use = /name\s*:\s*['"]onlineupg['"]|UpdateAction|MACRO_ONLINE_(?:UPDATE|CANCLE)\b(?!\s*:)/g, m;
+        while ((m = use.exec(page)) && seen.length < 14) if (m.index >= from) { seen.push(page.substr(Math.max(0, m.index - 250), 650).replace(/\s+/g, ' ')); from = m.index + 400; }
+        Lab.log('HUAWEI UPDATE ' + seen.join(' || ').slice(0, 6500));
+        Lab.log('HUAWEI VIEWS ' + (routes.match(/\/views\/[\w\/]+/g) || []).join(' ').slice(0, 3000));
+        Lab.log('HUAWEI MAP ' + (map.match(/["']?\w+["']?\s*:\s*["'][\w\/.?=&]+["']/g) || []).map(function (x) { return x.replace(/["'\s]/g, ''); }).join(' ').slice(0, 7500));
+        said.push('الحالة: ' + (state ? o.missing ? 'لا رد ' + o.missing : o.UpdateState : 'عنوانها غير معروف'));
+        if (now) said.push('النسخة الحالية: ' + now);
+        if (o.UpdateState === 18) return { ok: true, value: 'يوجد تحديث جديد: ' + (o.Version || '') + '. لم يُثبَّت شيء. ' + said.join('، ') };
+        if (o.UpdateState === undefined) return { ok: false, text: 'لم تُعرف حالة التحديث. ' + said.join('، ') };
+        // The page's own numbers (upgrade/publicData): 17 no new version, 18 a new one, 22 and 30 no answer.
+        if (o.UpdateState === 17) return { ok: true, value: 'بحث الراوتر ونسخته هي الأحدث' + (now ? ': ' + now : '') + '. لم يُثبَّت شيء.' };
+        return { ok: false, text: 'لم يكتمل البحث عن تحديث، ولم يُثبَّت شيء. ' + said.join('، ') };
+      } finally { h.logout(); }
+    }
+  },
+  {
+    // The Wi-Fi key comes only by a request of its own (system/pwd), locked with the router's public key.
+    // The page's own address list is read as well, to find its restart. The key itself is never shown.
+    id: 'huawei-key', step: 'رمز هواوي', kind: 'router', devices: /huawei/i, change: false,
+    run: function (env) {
+      var h = Huawei(env), why = h.login(), notes = [];
+      if (why) return { ok: false, text: why };
+      function text(path) { try { var r = h.page(path); return r.code === 200 ? r.body : ''; } catch (e) { return ''; } }
+      try {
+        Lab.progress('يقرأ قائمة أوامر الراوتر');
+        var util = text('/js/util.js'), map = '';
+        var tries = ((util.match(/["'][^"'\s]*api(?:\.js)?["']/g) || []).map(function (x) { return x.slice(1, -1).replace(/^\.?\/?/, '/').replace(/(\.js)?$/, '.js'); })).concat(['/js/api.js', '/vuex/api.js', '/lib/api.js', '/js/config/api.js', '/vuex/modules/api.js', '/router/api.js']);
+        tries.some(function (p) { var t = text(p); if (/timecontrol|fwmacfilter/.test(t)) { map = t; notes.push('map ' + p); } return map; });
+        var pairs = (map.match(/["']?\w+["']?\s*:\s*["'][\w\/.?=&]+["']/g) || []).map(function (x) { return x.replace(/["'\s]/g, ''); });
+        var k = h.wifiKey(), got = k.said;
+        // Last, so that a long report keeps it.
+        Lab.log('HUAWEI MAP ' + notes.join(' ') + ' ' + pairs.length + ' ' + pairs.join(' ').slice(0, 9000));
+        var fine = got.some(function (x) { return /✓/.test(x); });
+        return fine ? { ok: true, value: 'رمز الشبكة: ' + got.join('، ') + '. لا يُعرض الرمز نفسه هنا. الأوامر المعروفة: ' + pairs.length } : { ok: false, text: 'لم يُقرأ الرمز: ' + got.join('، ') + '. الأوامر المعروفة: ' + pairs.length + '. انسخ «تقرير كامل لهذا الراوتر» والصقه في المحادثة.' };
+      } finally { h.logout(); }
+    }
+  },
+  {
+    // Seen in the RX2 Pro's own Router Info page (routerInfo.js): systemCfg.runTime.
+    id: 'tenda-runtime', step: 'مدة تشغيل الجهاز', kind: 'router', devices: /tenda/i, change: false,
+    run: function () {
+      var s = Lab.tenda('systemCfg').systemCfg;
+      if (!s || s.runTime === undefined) return { ok: false, text: 'لا توجد runTime. الموجود: ' + Object.keys(s || {}).join(' ') };
+      return { ok: true, value: Lab.time(s.runTime) };
+    }
+  },
+  {
+    // The Deco page's own request (advanced/system/reboot): the same command, but only for the units
+    // that are connected. One disconnected unit in the list may be why the build's command is refused.
+    id: 'deco-restart', step: 'إعادة تشغيل', kind: 'router', devices: /deco/i, change: true,
+    run: function () {
+      var units;
+      try {
+        units = Lab.deco('admin/device?form=device_list', { operation: 'read' }).device_list || [];
+      } catch (e) {
+        // Nothing was sent yet. Right after a restart the Deco does not answer, so a second press ends here.
+        return { ok: false, text: 'الديكو لا يرد الآن، فلم يُرسل الأمر هذه المرة. إذا كان يعيد التشغيل فانتظر دقيقتين. (' + String(e && e.message || e) + ')' };
+      }
+      var on = units.filter(function (u) { return u.mac && u.group_status !== 'disconnected'; });
+      var seen = units.map(function (u) { return (u.device_model || '?') + ' ' + (u.role || '') + ' ' + (u.group_status || ''); }).join(' | ');
+      if (!on.length) return { ok: false, text: 'لا توجد وحدة متصلة. الموجود: ' + seen };
+      var order = { operation: 'reboot', params: { mac_list: on.map(function (u) { return { mac: u.mac }; }) } };
+      var path = 'admin/device?form=system', notes = [];
+      function done(how) {
+        return { ok: true, value: 'قبل الديكو الأمر (' + how + ')، وعدد الوحدات ' + on.length + '. انتظر نحو دقيقتين حتى تعود الشبكة.' };
+      }
+      var ways = Lab.decoRaw ? [['مشفر', false], ['بلا تشفير', true]] : [['مشفر', null]];
+      for (var i = 0; i < ways.length; i++) {
+        var how = ways[i][0];
+        Lab.progress('يرسل أمر إعادة التشغيل (' + how + ')');
+        try {
+          if (ways[i][1] === null) { Lab.deco(path, order); return done(how); }
+          var r = Lab.decoRaw(path, order, ways[i][1]);
+          if (Number(r.error_code) === 0) return done(how);
+          notes.push(how + ': error_code=' + r.error_code);
+        } catch (e) {
+          var why = String(e && e.message || e);
+          // Any answer but a refusal means that the line was cut after the command was sent: do not send again.
+          if (!/refused/.test(why)) return { ok: true, value: 'أُرسل الأمر ثم انقطع الرد (' + why + '). راقب الأضواء: هل أعاد التشغيل فعلاً؟' };
+          notes.push(how + ': ' + why);
+        }
+      }
+      return { ok: false, text: 'رفض الديكو الأمر. ' + notes.join('، ') + '. الوحدات: ' + seen };
+    }
+  },
+  {
+    // The WR940N's own Access Control: a rule that denies one device's packets. It stops the internet
+    // of that device only; the Wi-Fi of the router is not touched (its MAC filtering restarts it).
+    id: 'wr940n-internet', step: 'الحظر', kind: 'router', devices: /wr940n/i, change: true,
+    list: function (env) { return this.run(env, true); },
+    run: function (env, listOnly) {
+      var HOSTS = 'AccessCtrlHostsListsRpm.htm', RULES = 'AccessCtrlAccessRulesRpm.htm', FILTER = 'WlanMacFilterRpm.htm';
+      var macs = /([0-9A-Fa-f]{2}[-:]){5}[0-9A-Fa-f]{2}/g, one = /^([0-9A-Fa-f]{2}[-:]){5}[0-9A-Fa-f]{2}$/;
+      function no(t) { return { ok: false, text: t }; }
+      function norm(m) { return String(m).toUpperCase().replace(/:/g, '-'); }
+      function array(html, name) {
+        var m = new RegExp('var\\s+' + name + '\\s*=\\s*new\\s+Array\\s*\\(([\\s\\S]*?)\\)\\s*;').exec(html);
+        if (!m) return null;
+        var out = [], k = /"([^"]*)"|([^,\s"]+)/g, t;
+        while ((t = k.exec(m[1]))) out.push(t[1] !== undefined ? t[1] : t[2]);
+        return out;
+      }
+      function table(page, data, para) {
+        var rows = [], n = 1, p, html;
+        do {
+          html = Lab.tplink(page + (n > 1 ? '?Page=' + n : ''));
+          p = array(html, para);
+          var d = array(html, data) || [];
+          if (!p || p.length < 5) return null;
+          for (var i = 0; i < Number(p[2]); i++) rows.push({ v: d.slice(i * Number(p[3]), (i + 1) * Number(p[3])), at: i, page: n, id: (n - 1) * 8 + i });
+          n++;
+        } while (Number(p[1]) > 0 && n <= 8);
+        return { rows: rows, html: html };
+      }
+      function hosts() { var t = table(HOSTS, 'hosts_lists_data_param', 'hosts_lists_page_param'); return t && t.rows; }
+      function rules() {
+        var t = table(RULES, 'access_rules_data_param', 'access_rules_page_param'), g = t && array(t.html, 'access_global_cfg_dyn_array');
+        return g && g.length > 1 ? { rows: t.rows, on: g[0] === '1', allow: g[1] === '1' } : null;
+      }
+      function active(r) { return r.v[7] === '1'; }
+      function send(q) { try { return Lab.tplink(q); } catch (e) { return ''; } }
+      function until(get, test) {
+        for (var i = 0, answers = 0; i < 24 && answers < 3; i++) {
+          Lab.sleep(i ? 3000 : 800);
+          var now = null;
+          try { now = get(); } catch (e) { }
+          if (!now) continue;
+          answers++;
+          if (test(now)) return now;
+        }
+        return null;
+      }
+      function note(title, html) {
+        var t = html.replace(/\s+/g, ' ').replace(macs, 'MAC');
+        for (var i = 0; i < 6 && i * 3000 < t.length; i++) Lab.log(title + ' ' + (i + 1) + ' ' + t.slice(i * 3000, i * 3000 + 3000));
+      }
+      // The fields of an "add" form, each with the value it would send by itself.
+      function form(html) {
+        var fields = {}, tag, tags = /<(input|select)\b((?:[^>"']|\\?"[^"]*"|\\?'[^']*')*)>([\s\S]*?(?=<\/select|<input|<select|$))/gi;
+        function attr(t, n) { var m = new RegExp('\\b' + n + '\\s*=\\s*\\\\?["\']?([^"\'\\s>\\\\]*)', 'i').exec(t); return m ? m[1] : null; }
+        while ((tag = tags.exec(html))) {
+          var name = attr(tag[2], 'name'), type = (attr(tag[2], 'type') || 'text').toLowerCase();
+          if (!name || fields[name] !== undefined || /^(button|submit|reset|image)$/.test(type)) continue;
+          var pick = tag[1].toLowerCase() === 'select' && (/<option[^>]*\bselected\b[^>]*>/i.exec(tag[3]) || /<option[^>]*>/i.exec(tag[3]));
+          fields[name] = pick ? attr(pick[0], 'value') || '' : type === 'hidden' ? attr(tag[2], 'value') || '0' : '';
+        }
+        return fields;
+      }
+      // What the page itself puts in a hidden field: its own value, or the one its script copies from the
+      // page's data, as in "forms[0].fromAdd.value = hosts_lists_adv_dyn_array[9]". Null when neither is there.
+      function own(html, name) {
+        var tag = new RegExp('<input\\b[^>]*\\bname\\s*=\\s*["\']?' + name + '["\'\\s][^>]*>', 'i').exec(html);
+        if (!tag || !/\btype\s*=\s*["']?hidden/i.test(tag[0])) return null;
+        var set = new RegExp('\\.' + name + '\\.value\\s*=\\s*(\\w+)\\[(\\d+)\\]').exec(html), from = set && array(html, set[1]);
+        if (from) return from[Number(set[2])] === undefined ? null : from[Number(set[2])];
+        var v = /\bvalue\s*=\s*["']?([^"'\s>]+)/i.exec(tag[0]);
+        return v ? v[1] : null;
+      }
+      // Fills the form by the meaning of its names; a hidden field without a known meaning goes as the page
+      // would send it, and any other unknown name stops the change.
+      function fill(html, meanings) {
+        var f = form(html), out = [], strange = [], used = {};
+        Object.keys(f).forEach(function (name) {
+          var value = null;
+          if (/^(Changed|SelIndex)$/.test(name)) value = '0';
+          else if (name === 'Page') value = '1';
+          else if ((value = own(html, name)) === null) meanings.some(function (m) {
+            if (!m[0].test(name)) return false;
+            used[m[2]] = 1;
+            value = typeof m[1] === 'function' ? m[1](f[name]) : m[1];
+            return true;
+          });
+          if (value === null) strange.push(name); else if (value !== undefined) out.push(name + '=' + encodeURIComponent(value));
+        });
+        var missing = meanings.filter(function (m) { return m[3] && !used[m[2]]; }).map(function (m) { return m[2]; });
+        return strange.length || missing.length ? { bad: 'حقول غير معروفة: ' + (strange.join(' ') || '-') + '، ناقصة: ' + (missing.join(' ') || '-') + '، الموجود: ' + Object.keys(f).join(' ') }
+          : { query: out.concat('Save=Save').join('&') };
+      }
+
+      Lab.progress('يقرأ الأجهزة وقواعد الحظر');
+      var leases = array(Lab.tplink('AssignedIpAddrListRpm.htm'), 'DHCPDynList') || [], devices = [];
+      leases.forEach(function (v, i) { if (one.test(v)) devices.push({ mac: norm(v), name: leases[i - 1] || '?', ip: leases[i + 1] }); });
+      var wifi = (Lab.tplink('WlanStationRpm.htm?Page=1').match(macs) || []).map(norm);
+      wifi.forEach(function (m) {
+        if (!devices.some(function (x) { return x.mac === m; })) devices.push({ mac: m, name: 'جهاز ينتهي بـ ' + m.slice(-5), ip: '' });
+      });
+      // The MAC clone page names the device that is asking: this phone must never be the one blocked.
+      var mine = (Lab.tplink('MacCloneCfgRpm.htm').match(macs) || []).map(norm);
+      var me = mine.filter(function (m) { return devices.some(function (x) { return x.mac === m; }); });
+      var seen = ' [كودات ' + CODES_VERSION + ': الأجهزة ' + devices.length + '، منها هاتفك ' + me.length + ']';
+      var hs = hosts(), rs = rules();
+      if (!hs || !rs) return no('لم أستطع قراءة صفحات التحكم بالوصول، ولم يتغير شيء.' + seen);
+      function hostOf(list, mac) { return list.filter(function (h) { return h.v[0] === '0' && norm(h.v[4]) === mac; }); }
+      function ruleOf(r, list, mac) {
+        var names = hostOf(list, mac).map(function (h) { return h.v[1]; });
+        return r.rows.filter(function (x) { return names.indexOf(x.v[4]) >= 0; });
+      }
+      function isBlocked(mac) { return rs.on && !rs.allow && ruleOf(rs, hs, mac).some(active); }
+      // Devices blocked earlier by the Wi-Fi's MAC filtering are still found, so they can be let go.
+      function filtered() {
+        var html = Lab.tplink(FILTER), p = array(html, 'wlanFilterPara') || [], l = array(html, 'wlanFilterList') || [], out = [];
+        if (p[0] === '1' && p[1] === '0') for (var i = 0; i < Number(p[5]); i++) if (l[i * Number(p[6]) + 1] === '1') out.push({ mac: norm(l[i * Number(p[6])]), id: i, vap: p[8] });
+        return out;
+      }
+      var old = filtered();
+      hs.forEach(function (h) { if (h.v[0] === '0' && one.test(h.v[4]) && !devices.some(function (x) { return x.mac === norm(h.v[4]); }) && isBlocked(norm(h.v[4]))) devices.push({ mac: norm(h.v[4]), name: 'جهاز ينتهي بـ ' + norm(h.v[4]).slice(-5), ip: '' }); });
+      old.forEach(function (x) { if (!devices.some(function (y) { return y.mac === x.mac; })) devices.push({ mac: x.mac, name: 'جهاز ينتهي بـ ' + x.mac.slice(-5), ip: '' }); });
+      function held(mac) { return isBlocked(mac) || old.some(function (x) { return x.mac === mac; }); }
+      if (listOnly) {
+        if (!me.length) throw new Error('لم أستطع معرفة أي جهاز هو هاتفك.' + seen);
+        return devices.filter(function (x) { return mine.indexOf(x.mac) < 0; })
+          .map(function (x) { return { mac: x.mac, name: x.name, ip: x.ip || '', blocked: held(x.mac) }; });
+      }
+
+      var others = devices.filter(function (x) { return mine.indexOf(x.mac) < 0; });
+      var d = env.mac ? devices.filter(function (x) { return x.mac === norm(env.mac); })[0]
+        : devices.filter(function (x) { return x.ip && x.ip === env.address; })[0] ||
+          others.filter(function (x) { return held(x.mac); })[0] || (me.length && others.length === 1 ? others[0] : null);
+      if (!d) return no('لم يتغير شيء. ' + (others.length ? 'اكتب عنوان IP للجهاز في خانة «العنوان المسموح»، ثم اضغط «جرّب». الأجهزة: ' +
+        others.map(function (x) { return x.name + ' ' + x.ip; }).join(' | ') : 'لا يرى الراوتر جهازاً آخر غير هاتفك.') + seen);
+      var want = env.want || (held(d.mac) ? 'unblock' : 'block');
+
+      function release() {
+        // The rule goes before the host it names; the last of a page first, so the places stay right.
+        ruleOf(rs, hs, d.mac).reverse().forEach(function (r) { send(RULES + '?Del=' + r.at + '&Page=' + r.page); });
+        rs = until(rules, function (r) { return !ruleOf(r, hs, d.mac).length; });
+        if (!rs) return false;
+        hostOf(hs, d.mac).reverse().forEach(function (h) { send(HOSTS + '?Del=' + h.at + '&Page=' + h.page); });
+        hs = until(hosts, function (h) { return !hostOf(h, d.mac).length; }) || hosts() || [];
+        return true;
+      }
+      if (want === 'unblock') {
+        if (!held(d.mac)) return { ok: true, value: d.name + ' غير محظور أصلاً.' };
+        Lab.progress('يلغي الحظر');
+        if (hostOf(hs, d.mac).length && !release()) return no('لم يؤكد الراوتر إلغاء حظر ' + d.name + '. أعد المحاولة.');
+        var was = old.filter(function (x) { return x.mac === d.mac; })[0];
+        if (was) {
+          send(FILTER + '?Del=' + was.id + '&Page=1&vapIdx=' + (Number(was.vap) >= 1 ? was.vap : '1'));
+          return { ok: true, value: 'أُلغي الحظر القديم عن ' + d.name + '. قد ينقطع الواي فاي لحظات هذه المرة فقط. هل عاد الجهاز؟' };
+        }
+        return { ok: true, value: 'أُلغي حظر ' + d.name + ' والتأكيد من الراوتر. هل عاد إليه الإنترنت؟' };
+      }
+
+      if (mine.indexOf(d.mac) >= 0) return no('هذا هو هاتفك نفسه، فلم يُحظر. اختر جهازاً آخر.');
+      if (!me.length) return no('لم أستطع معرفة أي جهاز هو هاتفك، فلم أحظر شيئاً.' + seen);
+      if (held(d.mac)) return { ok: true, value: d.name + ' محظور أصلاً. هل الإنترنت مقطوع عنه؟' };
+      if (rs.allow && (rs.on || rs.rows.some(active))) return no('قواعد الراوتر الحالية تسمح لأجهزة محددة فقط، ولن أغيّر ذلك. لم يتغير شيء.');
+      if (!rs.on && rs.rows.some(function (r) { return active(r) && !/^Shm/.test(r.v[0]); })) return no('في الراوتر قواعد حظر قديمة ستعمل أيضاً إذا فُعّلت. احذفها من صفحة Access Control أولاً. لم يتغير شيء.');
+
+      var name = 'Shm' + d.mac.replace(/-/g, '').slice(-6);
+      if (hostOf(hs, d.mac).some(function (x) { return !/^Shm/.test(x.v[1]); })) return no('هذا الجهاز مضاف بيدك في صفحة Access Control، فلن أغيّر قاعدتك. لم يتغير شيء.');
+      if (hostOf(hs, d.mac).length && !release()) return no('بقيت محاولة سابقة لهذا الجهاز ولم تُحذف. أعد المحاولة.');
+      Lab.progress('يضيف ' + d.name);
+      var page = Lab.tplink(HOSTS + '?Add=Add&Page=1');
+      var h = fill(page, [[/name|desc/i, name, 'name', 1], [/mac/i, d.mac, 'mac', 1], [/type|mode/i, '0', 'type', 1], [/ip/i, '', 'ip']]);
+      if (h.bad) { note('HOST FORM', page); return no('نموذج إضافة الجهاز مختلف، فلم أرسل شيئاً. ' + h.bad + '. انسخ «تقرير كامل» والصقه في المحادثة.'); }
+      send(HOSTS + '?' + h.query);
+      hs = until(hosts, function (x) { return hostOf(x, d.mac).length > 0; });
+      if (!hs) { note('HOST FORM', page); return no('لم يُضف الراوتر الجهاز. لم يُحظر شيء. انسخ «تقرير كامل» والصقه في المحادثة.'); }
+
+      var place = hostOf(hs, d.mac)[0];
+      page = Lab.tplink(RULES + '?Add=Add&Page=1');
+      function any(v) { return /^\d+$/.test(v) && Number(v) > 63 ? v : '255'; }
+      var r = fill(page, [[/name|desc/i, name, 'name', 1], [/host/i, String(place.id), 'host', 1], [/target/i, any, 'target', 1], [/sched|time/i, any, 'schedule', 1], [/enable|status|state/i, '1', 'enable', 1]]);
+      if (r.bad) { note('RULE FORM', page); release(); return no('نموذج إضافة القاعدة مختلف، فلم يُحظر شيء. ' + r.bad + '. انسخ «تقرير كامل» والصقه في المحادثة.'); }
+      send(RULES + '?' + r.query);
+      // Taken only when the router shows it as meant: this device, any target, always.
+      function right(x) { return x.v[4] === place.v[1] && x.v[5] === 'NA' && x.v[6] === 'NA' && active(x); }
+      var now = until(rules, function (x) { return x.rows.some(right); });
+      if (!now) {
+        note('RULE FORM', page);
+        rs = rules() || rs;
+        release();
+        return no('لم يقبل الراوتر قاعدة الحظر، فأُزيلت ولم يُحظر شيء. انسخ «تقرير كامل» والصقه في المحادثة.');
+      }
+      if (!now.on || now.allow) {
+        Lab.progress('يفعّل الحظر');
+        send(RULES + '?enableCtrl=1&defRule=0&Page=1');
+        now = until(rules, function (x) { return x.on && !x.allow && x.rows.some(right); });
+        if (!now) return no('أُضيفت القاعدة، ولم يؤكد الراوتر تفعيلها. أعد المحاولة.');
+      }
+      return { ok: true, value: 'قُطع الإنترنت عن ' + d.name + (d.ip ? ' (' + d.ip + ')' : '') + ' والتأكيد من الراوتر، ويبقى متصلاً بالواي فاي. افتح صفحة على ذلك الجهاز: هل انقطع عنه الإنترنت؟' };
+    }
+  }
+];
+
+// Types still to be worked on, shown in «المطلوب».
+var TARGETS = ['Tenda RX2 Pro', 'TP-Link Archer C6', 'TP-Link Archer C80', 'TP-Link WR940N', 'TP-Link Deco', 'Huawei WS5200', 'Xiaomi', 'Mercusys', 'MikroTik'];
+
+// What has been proven on the real devices, by type and step, with where the code is. It is kept here
+// so that a new install of the lab, or cleared results, never lose it. Types and steps only.
+var PROVEN = {
+  'Tenda RX2 PRO': {
+    'الدخول': 'منقول إلى شموسة', 'اسم الشبكة': 'منقول إلى شموسة', 'رمز الشبكة': 'منقول إلى شموسة',
+    'عدد المتصلين': 'منقول إلى شموسة', 'مدة تشغيل الجهاز': 'منقول إلى شموسة', 'الحظر': 'منقول إلى شموسة',
+    'إعادة تشغيل': 'منقول إلى شموسة', 'التحديث': 'منقول إلى شموسة', 'الإدارة عن بعد': 'المختبر فقط'
+  },
+  'TP-Link Deco M4R': {
+    'الدخول': 'منقول إلى شموسة', 'اسم الشبكة': 'منقول إلى شموسة', 'رمز الشبكة': 'منقول إلى شموسة', 'عدد المتصلين': 'منقول إلى شموسة',
+    'إعادة تشغيل': 'منقول إلى شموسة', 'التحديث': 'منقول إلى شموسة'
+  },
+  'Huawei WS5200': {
+    'الدخول': 'منقول إلى شموسة', 'اسم الشبكة': 'منقول إلى شموسة', 'عدد المتصلين': 'منقول إلى شموسة',
+    'رمز الشبكة': 'منقول إلى شموسة', 'مدة تشغيل الجهاز': 'منقول إلى شموسة', 'الحظر': 'منقول إلى شموسة',
+    'إعادة تشغيل': 'منقول إلى شموسة', 'التحديث': 'منقول إلى شموسة'
+  },
+  'TP-Link Archer C6': {
+    'الدخول': 'منقول إلى شموسة', 'اسم الشبكة': 'منقول إلى شموسة', 'رمز الشبكة': 'منقول إلى شموسة', 'عدد المتصلين': 'منقول إلى شموسة',
+    'مدة تشغيل الجهاز': 'منقول إلى شموسة', 'الحظر': 'منقول إلى شموسة',
+    'إعادة تشغيل': 'منقول إلى شموسة', 'التحديث': 'منقول إلى شموسة',
+    'الإدارة عن بعد': 'المختبر فقط'
+  },
+  'TP-Link WR940N': {
+    'الدخول': 'منقول إلى شموسة', 'اسم الشبكة': 'منقول إلى شموسة', 'رمز الشبكة': 'منقول إلى شموسة', 'عدد المتصلين': 'منقول إلى شموسة',
+    'مدة تشغيل الجهاز': 'منقول إلى شموسة', 'الحظر': 'منقول إلى شموسة', 'إعادة تشغيل': 'منقول إلى شموسة'
+  }
+};
+
+// Models with the same programming: the card of "base" carries all their names, and "note" says which of
+// them the codes were really tried on. The others start with their own steps at zero until they are tried.
+var FAMILIES = [
+  {
+    name: 'TP-Link Archer C6 / C80', base: 'TP-Link Archer C6', like: 'Archer C6',
+    devices: /(?:archer|tp-link)\s*(?:archer\s*)?c(?:6|80)(?:\s*v[\d.]*)?$/i,
+    note: 'برمجتهما واحدة. جُرِّبت على C6، ولم تُجرَّب على C80 بعد.'
+  }
+];
+
+// What to do for a step, when it differs from what the lab says by itself:
+// { kind: 'router', devices: /c80/i, step: 'التحديث', text: '...' }
+var HOW = [
+  // Codes 2 searched nine of the Deco M4R's own readings (1.8.2): none holds a running time.
+  { kind: 'router', devices: /deco/i, step: 'مدة تشغيل الجهاز', text: 'غير مدعومة على هذا الراوتر' },
+  // The WR940N updates from a file only, and its menu has no remote management page.
+  { kind: 'router', devices: /wr940n/i, step: 'التحديث', text: 'غير مدعومة على هذا الراوتر (التحديث بملف فقط)' },
+  { kind: 'router', devices: /wr940n/i, step: 'الإدارة عن بعد', text: 'غير مدعومة على هذا الراوتر' }
+];
+
+// Steps that a type does not offer at all, so they do not count against it:
+// { kind: 'router', devices: /deco/i, step: '...' }
+var SKIP = [
+  { kind: 'router', devices: /deco/i, step: 'مدة تشغيل الجهاز' },
+  { kind: 'router', devices: /wr940n/i, step: 'التحديث' },
+  { kind: 'router', devices: /wr940n/i, step: 'الإدارة عن بعد' },
+  { kind: 'router', devices: /huawei/i, step: 'الإدارة عن بعد' }
+];
