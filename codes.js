@@ -11,7 +11,7 @@
 //      decoRaw(path, payload, plain) (whole answer; only in newer builds), onu(path, body), http(method, url, headers, body), time(seconds), log, sleep, secret, md5,
 //      keep(name, value), kept(name) (remembered on the phone for this router; only in newer builds),
 //      sha256, aesEncrypt(key, iv, text), aesDecrypt(key, iv, base64), progress.
-var CODES_VERSION = '65';
+var CODES_VERSION = '66';
 // Raised together with Codes.BUILD when the screens change, so an older app says that it needs a new build.
 var LAB_BUILD = 10;
 
@@ -2367,6 +2367,10 @@ var PROVEN = {
     'الدخول': 'المختبر فقط', 'اسم الشبكة': 'المختبر فقط', 'رمز الشبكة': 'المختبر فقط', 'عدد المتصلين': 'المختبر فقط',
     'الحظر': 'المختبر فقط', 'إعادة تشغيل': 'المختبر فقط', 'الإدارة عن بعد': 'المختبر فقط'
   },
+  'Tenda AC8': {
+    'الدخول': 'المختبر فقط', 'اسم الشبكة': 'المختبر فقط', 'رمز الشبكة': 'المختبر فقط', 'عدد المتصلين': 'المختبر فقط',
+    'الحظر': 'المختبر فقط', 'إعادة تشغيل': 'المختبر فقط', 'الإدارة عن بعد': 'المختبر فقط'
+  },
   'Tenda AC19': {
     'الدخول': 'المختبر فقط', 'اسم الشبكة': 'المختبر فقط', 'رمز الشبكة': 'المختبر فقط', 'عدد المتصلين': 'المختبر فقط',
     'مدة تشغيل الجهاز': 'المختبر فقط', 'الحظر': 'المختبر فقط', 'إعادة تشغيل': 'المختبر فقط', 'الإدارة عن بعد': 'المختبر فقط'
@@ -2407,6 +2411,8 @@ var HOW = [
 var SKIP = [
   // The AC8 (V03.03.10.03) shows how long the internet is connected, not how long it runs.
   { kind: 'router', devices: /tenda\s*ac8\b/i, step: 'مدة تشغيل الجهاز' },
+  // Neither its switches (macro_config.js) nor the scripts read speak of TR-069.
+  { kind: 'router', devices: /tenda\s*ac8\b/i, step: 'الربط بالسيرفر' },
   // The AC6 (V02.03.01.110) shows how long the internet is connected, not how long it runs; none of its scripts knows TR-069.
   { kind: 'router', devices: /tenda\s*ac6\b/i, step: 'مدة تشغيل الجهاز' },
   { kind: 'router', devices: /tenda\s*ac6\b/i, step: 'الربط بالسيرفر' },
