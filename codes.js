@@ -11,7 +11,7 @@
 //      decoRaw(path, payload, plain) (whole answer; only in newer builds), onu(path, body), http(method, url, headers, body), time(seconds), log, sleep, secret, md5,
 //      keep(name, value), kept(name) (remembered on the phone for this router; only in newer builds),
 //      sha256, aesEncrypt(key, iv, text), aesDecrypt(key, iv, base64), progress.
-var CODES_VERSION = '56';
+var CODES_VERSION = '57';
 // Raised together with Codes.BUILD when the screens change, so an older app says that it needs a new build.
 var LAB_BUILD = 10;
 
@@ -306,6 +306,14 @@ function TpCgi(env) {
     names = self.get('/js/oid_str.js');
     Lab.log('TPCGI signed in, names ' + names.length);
     return '';
+  };
+  self.names = function () { return names; };
+  // Changes, as its pages send them: [act, object, ['name=value', …]] each. 0 is the router's "done"; sent once.
+  self.send = function (orders) {
+    var a = Lab.http('POST', base + '/cgi?' + orders.map(function (x) { return x[0]; }).join('&'), { 'Referer': base + '/', 'Origin': base, 'Cookie': cookie, 'Content-Type': 'text/plain' },
+      orders.map(function (x, i) { return '[' + x[1] + '#' + NONE + '#' + NONE + ']' + i + ',' + x[2].length + '\r\n' + x[2].map(function (f) { return f + '\r\n'; }).join(''); }).join(''));
+    var m = /\[error\](-?\d+)/.exec(a.body || '');
+    return a.code === 200 && m ? Number(m[1]) : a.code + ' ' + String(a.body || '').replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 60);
   };
   // act: 1 get, 5 list, 6 list below a parent. Reads only; a name the router does not know gives null.
   self.ask = function (act, object, fields, parent) {
@@ -918,7 +926,87 @@ var CODES = [
     }
   },
   {
+    // The restart button of its own restart.htm; the order's name is taken from that page, and nothing is sent without it.
+    id: 'wr845n-restart', step: 'إعادة تشغيل', kind: 'router', devices: /wr845n/i, change: true,
+    run: function (env) {
+      function no(text) { return { ok: false, text: text }; }
+      var t = TpCgi(env), why = t.login();
+      if (why) return no(why + ' لم يُرسل شيء.');
+      var code = t.script(t.get('/main/restart.htm')), name = (/ACT_OP\s*,\s*(\w*REBOOT\w*)/.exec(code) || [])[1];
+      if (!name) {
+        var at = code.search(/ACT_OP|[rR]eboot\(/);
+        Lab.log('WR845N restart page: ' + code.slice(Math.max(0, at - 600), at + 1800));
+        return no('لم أجد أمر إعادة التشغيل في صفحة الراوتر، فلم يُرسل شيء. أرسل تقرير هذه المحاولة.');
+      }
+      Lab.progress('يرسل أمر إعادة التشغيل');
+      // Sent once and never repeated: without an answer it may still have arrived.
+      var said, lost = false, down = false;
+      try { said = t.send([[7, name, []]]); } catch (e) { said = String(e.message).slice(0, 80); lost = true; }
+      Lab.log('WR845N ' + name + ' -> ' + said);
+      if (!lost && said !== 0) return no('لم يقبل الراوتر أمر إعادة التشغيل (' + said + ').');
+      for (var i = 0; i < 10 && !down; i++) {
+        Lab.sleep(2000);
+        try { down = Lab.http('GET', 'http://' + env.host + '/', {}).code === 0; } catch (e) { down = true; }
+      }
+      if (lost && !down) return no('انقطع الاتصال عند الإرسال، والراوتر ما زال يعمل. لم يُعَد تشغيله (' + said + ').');
+      return { ok: true, value: 'قبل الراوتر إعادة التشغيل' + (down ? '، وانقطع فعلاً.' : '، ولم ينقطع خلال 20 ثانية.') + ' انتظر دقيقتين حتى يعود.' };
+    }
+  },
+  {
+    // Its own remote.htm: HTTP_CFG opens the port, and an empty remoteHost in APP_CFG is every address (shown there
+    // as 255.255.255.255). Read back afterwards.
+    id: 'wr845n-remote', step: 'الإدارة عن بعد', kind: 'router', devices: /wr845n/i, change: true,
+    run: function (env) {
+      var want = /^(read|close)$/.test(env.want) ? env.want : 'open', port = String(env.port || '8080');
+      function no(text) { return { ok: false, text: text }; }
+      var t = TpCgi(env), why = t.login();
+      if (why) return no(why + ' لم يتغير شيء.');
+      function read() {
+        var h = (t.ask(1, 'HTTP_CFG', ['httpRemoteEnabled', 'httpRemotePort']) || [])[0], a = (t.ask(1, 'APP_CFG', ['remoteHost']) || [])[0];
+        return h && a && /^[01]$/.test(h.httpRemoteEnabled || '') && /^\d+$/.test(h.httpRemotePort || '') && a.remoteHost !== undefined ? { on: h.httpRemoteEnabled === '1', port: h.httpRemotePort, who: a.remoteHost } : null;
+      }
+      function state(s) { return !s.on ? 'مغلقة' : 'مفتوحة على المنفذ ' + s.port + (s.who ? ' للعنوان ' + s.who + ' فقط' : ' لكل العناوين'); }
+      var now = read();
+      if (!now) return no('لم أستطع قراءة إعداد الإدارة عن بعد من الراوتر، ولم يتغير شيء.');
+      if (want === 'read') return { ok: true, value: 'الإدارة عن بعد ' + state(now) };
+      if (want === 'open' && port !== '80' && !(Number(port) >= 1024 && Number(port) <= 65535)) return no('يقبل هذا الراوتر المنفذ 80 أو من 1024 إلى 65535. لم يتغير شيء.');
+      function done(s) { return want === 'close' ? !s.on : s.on && s.port === port && !s.who; }
+      var already = done(now), said = '';
+      if (!already) {
+        Lab.progress(want === 'open' ? 'يفتح الإدارة عن بعد' : 'يغلق الإدارة عن بعد');
+        var orders = want === 'open' ? [[2, 'HTTP_CFG', ['httpRemoteEnabled=1', 'httpRemotePort=' + port]], [2, 'APP_CFG', ['remoteHost=']]]
+          : [[2, 'HTTP_CFG', ['httpRemoteEnabled=0', 'httpRemotePort=' + now.port]]];
+        // Sent once; what counts is what the router says afterwards.
+        try { said = t.send(orders); } catch (e) { said = String(e.message).slice(0, 80); }
+        now = null;
+        for (var i = 0; i < 5; i++) {
+          Lab.sleep(2000);
+          var seen = null;
+          try { seen = read(); } catch (e) { }
+          if (seen) now = seen;
+          if (now && done(now)) break;
+        }
+        Lab.log('WR845N REMOTE answer ' + said + ', after ' + JSON.stringify(now));
+        if (!now) return no('أُرسل الأمر (' + said + ')، ولم أستطع قراءة الحالة بعده. اضغط «قراءة الحالة» بعد دقيقة.');
+        if (!done(now)) return no('لم يقبل الراوتر التغيير (' + said + '). الإدارة عن بعد الآن ' + state(now) + '.');
+      }
+      var text = 'الإدارة عن بعد ' + state(now) + (already ? '، وكانت كذلك قبل المحاولة.' : '، وقرأت ذلك من الراوتر بعد الحفظ.');
+      if (want === 'open') {
+        var ip = '';
+        ['WAN_IP_CONN', 'WAN_PPP_CONN'].forEach(function (x) {
+          try { (t.ask(5, x, ['externalIPAddress']) || []).forEach(function (w) { if (!ip && /^(?!0\.)\d+(\.\d+){3}$/.test(w.externalIPAddress || '')) ip = w.externalIPAddress; }); } catch (e) { }
+        });
+        if (ip) {
+          text += ' عنوانه من الخارج: http://' + ip + ':' + now.port;
+          if (/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/.test(ip)) text += ' (هذا عنوان داخلي من الشبكة الأعلى، فيُفتح منها فقط لا من الإنترنت)';
+        }
+      }
+      return { ok: true, value: text };
+    }
+  },
+  {
     // Reading only: the parts of the router's own pages that send its orders, so that nothing is guessed later.
+    // What is left to read are the pages that stop the internet of one device.
     id: 'wr845n-orders', step: 'أوامر WR845N', kind: 'router', devices: /wr845n/i, change: false,
     run: function (env) {
       Lab.progress('يدخل إلى الراوتر');
@@ -940,7 +1028,7 @@ var CODES = [
       function show(step, name, code, words, most) {
         var spans = [], m, re = new RegExp(words, 'g');
         while ((m = re.exec(code))) {
-          var from = Math.max(0, m.index - 350), to = Math.min(code.length, m.index + 450), last = spans[spans.length - 1];
+          var from = Math.max(0, m.index - 600), to = Math.min(code.length, m.index + 450), last = spans[spans.length - 1];
           if (last && from <= last[1]) last[1] = to; else spans.push([from, to]);
         }
         var out = spans.map(function (x) { return code.slice(x[0], x[1]); }).join(' ~~ ').slice(0, most);
@@ -953,7 +1041,7 @@ var CODES = [
         var pages = list.filter(function (x) { return match.test(x); });
         if (!pages.length) pages = guess;
         var got = false, left = most;
-        for (var i = 0; i < pages.length && i < 5 && left > 200; i++) {
+        for (var i = 0; i < pages.length && i < 10 && left > 200; i++) {
           var html = page(pages[i]), before = tail.join('').length;
           if (!html) continue;
           if (show(title, pages[i], t.script(html), ACT, left)) got = true;
@@ -963,14 +1051,9 @@ var CODES = [
         }
         (got ? found : missing).push(title);
       }
-      var lib = t.get('/js/lib.js').replace(/\s+/g, ' ');
-      show('طريقة الإرسال', 'lib.js', lib, '\\bexe\\s*[:=]\\s*function|/cgi\\?', 1800);
-      step('المتصلون', /^(wlStats|dhcpClient|lanHosts?)\.htm$/i, ['wlStats.htm', 'dhcpClient.htm'], 1500);
-      step('التحديث', /^(softup|cloud\w*|onlineUp\w*)\.htm$/i, ['softup.htm'], 900);
-      step('إعادة تشغيل', /^(restart|reboot)\.htm$/i, ['restart.htm'], 900);
-      step('الربط بالسيرفر', /^cwmp\.htm$/i, ['cwmp.htm'], 2300);
-      step('الإدارة عن بعد', /^(remote|manageCtrl|local)\.htm$/i, ['remote.htm', 'manageCtrl.htm'], 2300);
-      step('الحظر', /^(fwRules|accessCtrl|parentCtrl|wlAcl)\.htm$/i, ['fwRules.htm', 'parentCtrl.htm', 'wlAcl.htm'], 6300, /rule|acl|edit|add|parent/i);
+      tail.push('ORDER pages ' + list.join(' '));
+      tail.push('ORDER objects ' + (t.names().match(/\b[A-Z][A-Z0-9_]*(?:FIREWALL|HOST|RULE|TASK|SCHE|PARENT|ACL|FILTER)[A-Z0-9_]*(?=\s*=\s*["'])/g) || []).join(' ') + ' ' + (t.names().match(/\b(?:FIREWALL|RULE)\s*=\s*[^,;]+/g) || []).join(' '));
+      step('قطع الإنترنت عن جهاز', /^(fw|accessCtrl|parentCtrl|parentalCtrl)\w*\.htm$/i, ['fwRules.htm', 'fwRulesAdv.htm', 'fwLan.htm', 'fwLanAdv.htm', 'fwSche.htm', 'parentCtrl.htm'], 14500, /fw|parent|access|rule/i);
       // Last in the log, whose end is what a long report keeps.
       tail.forEach(function (x) { Lab.log(x); });
       if (!found.length) return { ok: false, text: 'دخلت، لكن لم أجد الأوامر في صفحات الراوتر. لم يتغير شيء. أرسل تقرير الراوتر كاملاً.' };
@@ -1731,7 +1814,8 @@ var HOW = [
   { kind: 'router', devices: /deco/i, step: 'مدة تشغيل الجهاز', text: 'غير مدعومة على هذا الراوتر' },
   // The WR940N updates from a file only, and its menu has no remote management page.
   { kind: 'router', devices: /wr940n/i, step: 'التحديث', text: 'غير مدعومة على هذا الراوتر (التحديث بملف فقط)' },
-  { kind: 'router', devices: /wr940n/i, step: 'الإدارة عن بعد', text: 'غير مدعومة على هذا الراوتر' }
+  { kind: 'router', devices: /wr940n/i, step: 'الإدارة عن بعد', text: 'غير مدعومة على هذا الراوتر' },
+  { kind: 'router', devices: /wr845n/i, step: 'التحديث', text: 'غير مدعومة على هذا الراوتر (التحديث بملف فقط)' }
 ];
 
 // Steps that a type does not offer at all, so they do not count against it:
@@ -1740,6 +1824,9 @@ var SKIP = [
   // The AC6 (V02.03.01.110) shows how long the internet is connected, not how long it runs; none of its scripts knows TR-069.
   { kind: 'router', devices: /tenda\s*ac6\b/i, step: 'مدة تشغيل الجهاز' },
   { kind: 'router', devices: /tenda\s*ac6\b/i, step: 'الربط بالسيرفر' },
+  // The WR845N (0.9.1 3.16) updates from a file only, and its own switches leave TR-069 (INCLUDE_CWMP) out.
+  { kind: 'router', devices: /wr845n/i, step: 'التحديث' },
+  { kind: 'router', devices: /wr845n/i, step: 'الربط بالسيرفر' },
   // Only by its own button, never in a quick check.
   { kind: 'router', devices: /tenda/i, step: 'أوامر تيندا القديم' },
   { kind: 'router', devices: /deco/i, step: 'مدة تشغيل الجهاز' },
