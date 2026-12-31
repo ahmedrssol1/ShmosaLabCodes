@@ -11,9 +11,9 @@
 //      decoRaw(path, payload, plain) (whole answer; only in newer builds), onu(path, body), http(method, url, headers, body), time(seconds), log, sleep, secret, md5,
 //      keep(name, value), kept(name) (remembered on the phone for this router; only in newer builds),
 //      sha256, aesEncrypt(key, iv, text), aesDecrypt(key, iv, base64), progress.
-var CODES_VERSION = '51';
+var CODES_VERSION = '52';
 // Raised together with Codes.BUILD when the screens change, so an older app says that it needs a new build.
-var LAB_BUILD = 9;
+var LAB_BUILD = 10;
 
 // Remote management of the Archer C80 family, as its own administration page saves it: the block RMTHOST
 // with rule 0 (off), 1 (everyone) or 2 (one address), addr, port, enableHttps and httpsPort. The block's
@@ -293,6 +293,8 @@ function OldTenda(env) {
   self.read = function (names) { return json('/goform/getStatus?modules=' + names) || {}; };
   // The ways of the main app, the one that worked on the real router first.
   self.enter = function () {
+    // Newer builds of the lab bring their own open sign-in along; this router refuses a second one.
+    if (self.read('internetStatus').internetStatus) { Lab.log('OLD TENDA already signed in'); return true; }
     var ways = [btoa(unescape(encodeURIComponent(env.password))), Lab.md5(env.password), env.password];
     for (var i = 0; i < ways.length; i++) {
       Lab.secret(ways[i]);
@@ -300,13 +302,19 @@ function OldTenda(env) {
       if (/login/i.test(String((a.headers || {}).location || ''))) continue;
       if (self.read('internetStatus').internetStatus) { Lab.log('OLD TENDA signed in, way ' + (i + 1)); return true; }
     }
+    // Its page says what the number after login.html means.
+    var js = (/src\s*=\s*["']\.?\/?(js\/login\.js[^"']*)/.exec(first) || [])[1], code = js || env.build < 10 ? get('/' + (js || 'js/login.js')).body : '', at = code.search(/split\(["']\?["']\)|location\.search|\.href\.(?:split|indexOf)/);
+    if (at >= 0) Lab.log('OLD TENDA login page: ' + code.slice(Math.max(0, at - 200), at + 900).replace(/\s+/g, ' '));
     return false;
   };
+  self.refused = env.build < 10 ? 'لم يقبل الراوتر دخولاً ثانياً مع دخول المختبر. ثبّت نسخة المختبر الجديدة.' : 'لم يقبل الراوتر الدخول. اضغط «دخول» أولاً ثم جرّب.';
   // The router's own pages and scripts, found from its index page on; libraries and languages are left out.
   self.pages = function () {
     if (all) return all;
     all = {};
     var wait = ['/index.html', '/main.html'], known = {}, n = 0;
+    // index.js loads "./<menu id>.html" with "./js/<menu id>.js": the ids of the menu are its pages.
+    var menu = ['status', 'internet', 'wireless', 'net_control', 'parental_control', 'advance', 'advanced', 'system', 'system_config', 'sys_manage', 'administration'];
     wait.forEach(function (x) { known[x] = 1; });
     function add(path) {
       path = path.replace(/[?#].*$/, '').replace(/\/\.\//g, '/').replace(/[^\/]+\/\.\.\//g, '');
@@ -314,12 +322,20 @@ function OldTenda(env) {
       known[path] = 1;
       wait.push(path);
     }
-    while (wait.length && n < 70) {
+    menu.forEach(function (x) { add('/' + x + '.html'); });
+    while (wait.length && n < 150) {
       var path = wait.shift(), page = get(path), dir = path.replace(/[^\/]*$/, '');
       n++;
       if (page.code !== 200 || !page.body || login(page)) continue;
       if (/\.js$/.test(path) && /^\s*<(!doctype|html)/i.test(page.body)) continue;
       all[path] = page.body;
+      if (/\.html$/.test(path)) {
+        add('/js' + path.replace(/\.html$/, '.js'));
+        (page.body.match(/<(?:li|a|span|div|p|dl|dd)\b[^>]*>/gi) || []).forEach(function (x) {
+          var id = (/\bid\s*=\s*["']([a-z][\w-]{2,30})["']/i.exec(x) || [])[1];
+          if (id && (path === '/index.html' || /class\s*=\s*["'][^"']*(?:item|menu|nav|func|entry|adv)/i.test(x))) add('/' + id + '.html');
+        });
+      }
       (page.body.match(/src\s*=\s*["'][^"']+\.js/gi) || []).forEach(function (x) { x = x.replace(/^src\s*=\s*["']/i, ''); if (!/^\w+:|^\/\//.test(x)) add(x.charAt(0) === '/' ? x : dir + x); });
       (page.body.match(/["'][\w.\/-]+\.html\b/g) || []).forEach(function (x) { x = x.slice(1).replace(/^\.\//, ''); add(x.charAt(0) === '/' ? x : '/' + x); });
       // A menu can name its pages without their ending; each has a script of the same name.
@@ -424,7 +440,7 @@ function tr069(env) {
     });
   } else if (/tenda/i.test(env.device) && (old = OldTenda(env))) {
     Lab.progress('يقرأ صفحات تيندا');
-    if (!old.enter()) return { ok: false, text: 'لم يقبل الراوتر الدخول، فلم أفحص TR-069. لم يتغير شيء.' };
+    if (!old.enter()) return { ok: false, text: old.refused + ' لم أفحص TR-069، ولم يتغير شيء.' };
     var parts = old.pages(), found = {};
     opened = Object.keys(parts).length;
     if (!opened) return { ok: false, text: 'دخلت، لكن لم أستطع قراءة صفحات الراوتر. لا أعرف هل TR-069 موجود فيه. لم يتغير شيء.' };
@@ -960,7 +976,7 @@ var CODES = [
       Lab.progress('يدخل إلى الراوتر');
       var old = OldTenda(env);
       if (!old) return { ok: true, value: 'هذا تيندا من الجيل الجديد، ولا يحتاج هذه القراءة.' };
-      if (!old.enter()) return { ok: false, text: 'لم يقبل الراوتر الدخول. لم يتغير شيء.' };
+      if (!old.enter()) return { ok: false, text: old.refused + ' لم يتغير شيء.' };
       old.about();
       var pages = old.pages(), files = Object.keys(pages), orders = {}, missing = [];
       files.forEach(function (f) { (pages[f].match(/goform\/\w+/g) || []).forEach(function (x) { orders[x.slice(7)] = f; }); });
@@ -1005,7 +1021,7 @@ var CODES = [
     run: function (env) {
       var old = OldTenda(env);
       if (old) {
-        if (!old.enter()) return { ok: false, text: 'لم يقبل الراوتر الدخول.' };
+        if (!old.enter()) return { ok: false, text: old.refused };
         var one = old.about(), then = Date.now(), name = Object.keys(one).filter(function (k) { return /^\w*(run|up|running|work|boot)_?time$/i.test(k); });
         if (!name.length) return { ok: false, text: 'لا يعرض الراوتر مدة تشغيله في صفحة الحالة. الموجود: ' + Object.keys(one).join(' ').slice(0, 600), model: old.model };
         // Only a number that moves with the clock is a running time in seconds.
