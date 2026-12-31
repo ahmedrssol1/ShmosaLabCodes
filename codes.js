@@ -11,7 +11,7 @@
 //      decoRaw(path, payload, plain) (whole answer; only in newer builds), onu(path, body), http(method, url, headers, body), time(seconds), log, sleep, secret, md5,
 //      keep(name, value), kept(name) (remembered on the phone for this router; only in newer builds),
 //      sha256, aesEncrypt(key, iv, text), aesDecrypt(key, iv, base64), progress.
-var CODES_VERSION = '67';
+var CODES_VERSION = '68';
 // Raised together with Codes.BUILD when the screens change, so an older app says that it needs a new build.
 var LAB_BUILD = 10;
 
@@ -406,6 +406,9 @@ function TendaMaster(env) {
   return self;
 }
 
+// The report hides whatever follows words like "password=", which is just the part of a script that is needed.
+function readable(code) { return code.replace(/\s+/g, ' ').replace(/passw/gi, 'pass_w').replace(/pwd/gi, 'p_wd').replace(/psk/gi, 'p_sk').replace(/token/gi, 'tok_en').replace(/cookie/gi, 'cook_ie').replace(/secret/gi, 'sec_ret').replace(/authorization/gi, 'author_ization'); }
+
 // The AC8: its sign-in page looks like the AC6's, but it refuses the AC6's ways. How the password is written is read
 // from the router's own scripts and sent once: md5(encode(password) + random), where goform/getstok gives the random part
 // and encode is base64. When that is not what its scripts say, nothing is sent and they go to the report.
@@ -432,8 +435,7 @@ function TendaAc8(env) {
     try { var o = a.code === 200 ? JSON.parse(a.body) : null; learn(o); return o; } catch (e) { return null; }
   };
   self.show = function (o) { return JSON.stringify(o, function (k, v) { return v && typeof v !== 'object' && /pwd|pass|key|psk|user|account/i.test(k) ? '***' : v; }); };
-  // The report hides whatever follows words like "password=", which is just the part of a script that is needed.
-  self.plain = function (code) { return code.replace(/\s+/g, ' ').replace(/passw/gi, 'pass_w').replace(/pwd/gi, 'p_wd').replace(/psk/gi, 'p_sk').replace(/token/gi, 'tok_en').replace(/cookie/gi, 'cook_ie').replace(/secret/gi, 'sec_ret').replace(/authorization/gi, 'author_ization'); };
+  self.plain = readable;
   function inside() {
     self.home = '';
     ['main', 'index'].forEach(function (x) { if (!self.home && /<\w/.test(self.file('/' + x + '.html'))) self.home = x; });
@@ -1607,6 +1609,70 @@ var CODES = [
     }
   },
   {
+    // Reading only: how a router's own page saves the name and the key of its Wi-Fi, so that the change is written
+    // from what the router itself sends. Names of networks stay readable; keys are hidden.
+    id: 'wifi-way', step: 'طريقة تغيير الشبكة', kind: 'router', devices: /tenda\s*(?:ac(?:6|8|19)|f3)\b|wr845n/i, change: false,
+    run: function (env) {
+      var tail = [], found = false, KEPT = ' لم يتغير شيء.', d = env.device || '';
+      function no(text) { return { ok: false, text: text }; }
+      function put(name, code) { code = readable(code); if (code.length > 30 && name.indexOf('common.js') < 0) found = true; for (var i = 0; i < code.length; i += 3500) tail.push('WIFI ' + name + ' ' + code.slice(i, i + 3500)); }
+      // The parts of a script around some words, joined where they touch.
+      function near(name, code, words, before, after, most) {
+        var re = new RegExp(words, 'g'), m, spans = [];
+        code = code.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/\s+/g, ' ');
+        while ((m = re.exec(code))) {
+          var from = Math.max(0, m.index - before), to = Math.min(code.length, m.index + after), last = spans[spans.length - 1];
+          if (last && from <= last[1]) last[1] = Math.max(last[1], to); else spans.push([from, to]);
+        }
+        if (spans.length) put('[' + name + ' ' + code.length + ']', spans.map(function (x) { return code.slice(x[0], x[1]); }).join(' ~~ ').slice(0, most));
+      }
+      function state(name, o) {
+        (function learn(x) { Object.keys(x || {}).forEach(function (k) { if (x[k] && typeof x[k] === 'object') learn(x[k]); else if (/pwd|pass|key|psk/i.test(k) && String(x[k]).length >= 8) Lab.secret(String(x[k])); }); })(o);
+        tail.push('WIFI now ' + name + ' ' + (o ? JSON.stringify(o, function (k, v) { return v && typeof v !== 'object' && /pwd|pass|key|psk/i.test(k) && !/^(true|false)$/.test(v) ? '(' + String(v).length + ' chars)' : v; }).slice(0, 3000) : 'no answer'));
+      }
+      Lab.progress('يدخل إلى الراوتر');
+      if (/wr845n/i.test(d)) {
+        var t = TpCgi(env), why = t.login();
+        if (why) return no(why + KEPT);
+        Lab.progress('يقرأ صفحة الواي فاي');
+        ['wlBasic.htm', 'wlSec.htm'].forEach(function (x) {
+          var html = t.get('/main/' + x) || t.get('/' + x);
+          Lab.sleep(150);
+          if (html) near(x, t.script(html), '\\$\\.(?:act|exe|cgi)\\(', 700, 500, 7000);
+        });
+        // A field that it does not know makes the whole question fail; then the known ones alone.
+        state('LAN_WLAN', t.ask(5, 'LAN_WLAN', ['name', 'enable', 'SSID', 'beaconType', 'basicAuthenticationMode', 'basicEncryptionModes', 'WPAAuthenticationMode', 'WPAEncryptionModes', 'IEEE11iAuthenticationMode', 'IEEE11iEncryptionModes', 'X_TP_PreSharedKey', 'X_TP_GroupKeyUpdateInterval']) || t.ask(5, 'LAN_WLAN', ['SSID', 'beaconType', 'X_TP_PreSharedKey']));
+      } else if (/ac19\b/i.test(d)) {
+        var m = TendaMaster(env), whyNot = m.login();
+        if (whyNot) return no(whyNot + KEPT);
+        Lab.progress('يقرأ صفحة الواي فاي');
+        var page = (/["']wrl_ssid_pwd["']\s*:[^;]{0,120}?["']([\w.-]+\.html)["']/.exec(m.file('/js/main.js')) || /["']wrl_ssid_pwd["'][^;]{0,160}?["']([\w.-]+\.html)["']/.exec(m.file('/js/main.js')) || [])[1] || 'wireless_ssid.html', html = m.file('/' + page), all = html;
+        put('[' + page + ' fields]', (html.match(/<(?:input|select|option)\b[^>]*>/gi) || []).join(' ').slice(0, 3500));
+        (html.match(/src\s*=\s*["'][^"'?]+\.js/gi) || []).forEach(function (x) {
+          x = x.replace(/^src\s*=\s*["']\.?\/?/i, '');
+          if (/libs\/|lang\/|macro_config|public|reasy/i.test(x)) return;
+          Lab.sleep(150);
+          near(x, m.file('/' + x), 'getSubmitData|WifiBasicSet|checkData|encode|encrypt', 100, 2600, 9000);
+        });
+        state('WifiBasicGet', m.json('WifiBasicGet'));
+      } else {
+        var old = OldTenda(env);
+        if (!old) return no('لم تظهر الصفحة المعروفة لهذا الراوتر على هذا العنوان.' + KEPT);
+        if (!old.enter()) return no(old.refused + KEPT);
+        Lab.progress('يقرأ صفحة الواي فاي');
+        var code = old.file('/js/wireless.js');
+        near('wireless.js', code, 'beforeSubmit\\s*=', 0, 1500, 1500);
+        near('wireless.js', code, /moduleName\s*=\s*"wifiBasicCfg"/.test(code) ? 'moduleName\\s*=\\s*"wifiBasicCfg"' : 'getSubmitData', 100, 9000, 9000);
+        near('common.js', old.file('/js/libs/common.js'), 'function objToString|objToString\\s*=', 0, 700, 700);
+        state('getWifi', old.json('/goform/getWifi?modules=wifiBasicCfg'));
+      }
+      // Last in the log, whose end is what a long report keeps.
+      tail.forEach(function (x) { Lab.log(x); });
+      if (!found) return no('دخلت، لكن لم أجد في صفحات الراوتر كيف يحفظ الاسم والرمز.' + KEPT + ' أرسل تقرير الراوتر كاملاً.');
+      return { ok: true, value: 'قرأت كيف يحفظ الراوتر اسم الشبكة ورمزها. لم يتغير شيء.\nأرسل تقرير الراوتر كاملاً.' };
+    }
+  },
+  {
     // The sign-in and first readings of an AC19. Only readings that its own scripts use are asked for.
     id: 'ac19-read', step: 'فحص سريع', kind: 'router', devices: /tenda\s*ac19\b/i, change: false,
     run: function (env) {
@@ -2012,6 +2078,7 @@ var CODES = [
         if (net !== 'true' && !(net === undefined && /ac8\b/i.test(env.device || ''))) return no('لا يوجد إنترنت في الراوتر، فلم يستطع البحث. لم يُثبَّت شيء.');
         return { ok: true, value: 'لا يوجد تحديث: بحث الراوتر ولم يجد نسخة أحدث من ' + now + '.' };
       }
+      if (/f3\b/i.test(env.device || '') && !Object.keys(f).length) return no('هذه النسخة من الراوتر (' + now + ') لا تجيب عن البحث عن تحديث، فالأرجح أنها لا تدعم التحديث أونلاين. لم يُثبَّت شيء.');
       if (f.hasNewSoftVersion !== 'true' || !f.updateVersion || !now) return no('لم تُعرف نتيجة البحث، ولم يُثبَّت شيء.');
       var notes = [].concat(f.newVersionOptimize || []).join('\n').replace(/<[^>]*>/g, '').trim().slice(0, 700), date = f.updateDate ? ' (' + f.updateDate + ')' : '';
       return {
@@ -2374,6 +2441,10 @@ var PROVEN = {
     'الدخول': 'المختبر فقط', 'اسم الشبكة': 'المختبر فقط', 'رمز الشبكة': 'المختبر فقط', 'عدد المتصلين': 'المختبر فقط',
     'الحظر': 'المختبر فقط', 'إعادة تشغيل': 'المختبر فقط', 'الإدارة عن بعد': 'المختبر فقط'
   },
+  'Tenda F3': {
+    'الدخول': 'المختبر فقط', 'اسم الشبكة': 'المختبر فقط', 'رمز الشبكة': 'المختبر فقط', 'عدد المتصلين': 'المختبر فقط',
+    'الحظر': 'المختبر فقط', 'إعادة تشغيل': 'المختبر فقط', 'الإدارة عن بعد': 'المختبر فقط'
+  },
   'Tenda AC19': {
     'الدخول': 'المختبر فقط', 'اسم الشبكة': 'المختبر فقط', 'رمز الشبكة': 'المختبر فقط', 'عدد المتصلين': 'المختبر فقط',
     'مدة تشغيل الجهاز': 'المختبر فقط', 'الحظر': 'المختبر فقط', 'إعادة تشغيل': 'المختبر فقط', 'الإدارة عن بعد': 'المختبر فقط'
@@ -2406,12 +2477,17 @@ var HOW = [
   // The WR940N updates from a file only, and its menu has no remote management page.
   { kind: 'router', devices: /wr940n/i, step: 'التحديث', text: 'غير مدعومة على هذا الراوتر (التحديث بملف فقط)' },
   { kind: 'router', devices: /wr940n/i, step: 'الإدارة عن بعد', text: 'غير مدعومة على هذا الراوتر' },
-  { kind: 'router', devices: /wr845n/i, step: 'التحديث', text: 'غير مدعومة على هذا الراوتر (التحديث بملف فقط)' }
+  { kind: 'router', devices: /wr845n/i, step: 'التحديث', text: 'غير مدعومة على هذا الراوتر (التحديث بملف فقط)' },
+  { kind: 'router', devices: /tenda\s*f3\b/i, step: 'التحديث', text: 'غير مدعومة على هذا الراوتر' }
 ];
 
 // Steps that a type does not offer at all, so they do not count against it:
 // { kind: 'router', devices: /deco/i, step: '...' }
 var SKIP = [
+  // Its system page does not ask for a new version as the AC8's does, and the search is answered with nothing.
+  { kind: 'router', devices: /tenda\s*f3\b/i, step: 'التحديث' },
+  // Only by its own button, never in a quick check.
+  { kind: 'router', devices: /tenda|wr845n/i, step: 'طريقة تغيير الشبكة' },
   // The F3 (V03.03.01.40) shows how long the internet is connected only, and nine of its scripts have no TR-069.
   { kind: 'router', devices: /tenda\s*f3\b/i, step: 'مدة تشغيل الجهاز' },
   { kind: 'router', devices: /tenda\s*f3\b/i, step: 'الربط بالسيرفر' },
