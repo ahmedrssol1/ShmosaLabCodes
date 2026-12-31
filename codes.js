@@ -11,7 +11,7 @@
 //      decoRaw(path, payload, plain) (whole answer; only in newer builds), onu(path, body), http(method, url, headers, body), time(seconds), log, sleep, secret, md5,
 //      keep(name, value), kept(name) (remembered on the phone for this router; only in newer builds),
 //      sha256, aesEncrypt(key, iv, text), aesDecrypt(key, iv, base64), progress.
-var CODES_VERSION = '55';
+var CODES_VERSION = '56';
 // Raised together with Codes.BUILD when the screens change, so an older app says that it needs a new build.
 var LAB_BUILD = 10;
 
@@ -265,6 +265,66 @@ var DECO_CWMP = 'admin/cwmp?form=cwmp_info';
 function decoData(a) {
   var d = a && (Number(a.error_code) === 0 ? a.result || a.data : a.success === true ? a.data || a.result : null);
   return d && typeof d === 'object' && !Array.isArray(d) ? d : null;
+}
+
+// The TP-Link pages that ask "/cgi" for named objects (seen on a WR845N): the sign-in is a cookie that the login page
+// itself makes, sent with each request. It is tried once: these routers lock their sign-in after some wrong tries.
+function TpCgi(env) {
+  var base = 'http://' + env.host, self = {}, cookie = '', names = '';
+  var NONE = '0,0,0,0,0,0';
+  function get(path) { return Lab.http('GET', base + path, { 'Referer': base + '/', 'Cookie': cookie || 'x=1' }); }
+  function script(html) { return (html.match(/<script\b[^>]*>[\s\S]*?<\/script>/gi) || []).map(function (x) { return x.replace(/^<script\b[^>]*>|<\/script>$/gi, ''); }).join('\n').replace(/\s+/g, ' ').trim(); }
+  function asks(html) { return /pcPassword|loginBox|PCSubWin/.test(html); }
+  self.get = function (path) { var a = get(path); return a.code === 200 && !asks(a.body || '') ? a.body || '' : ''; };
+  self.script = script;
+  // Empty when signed in, or the reason in words.
+  self.login = function () {
+    var page = get('/').body || '', code = script(page), at;
+    if (!/document\.cookie/.test(code)) (page.match(/src\s*=\s*["'][^"']+\.js[^"']*/gi) || []).slice(0, 6).forEach(function (x) {
+      x = x.replace(/^src\s*=\s*["']/i, '');
+      if (/^\w+:|^\/\/|jquery/i.test(x)) return;
+      var one = get('/' + x.replace(/^(\.{0,2}\/)+/, ''));
+      if (one.code === 200 && /document\.cookie/.test(one.body || '')) code += ' ' + one.body.replace(/\s+/g, ' ');
+    });
+    at = code.search(/document\.cookie\s*=\s*["']Authorization/i);
+    if (at < 0) at = code.search(/document\.cookie/);
+    Lab.log('TPCGI login page: ' + (at < 0 ? code.slice(0, 3000) : code.slice(Math.max(0, at - 1500), at + 1200)));
+    if (asks(page) && (at < 0 || /cgi\/(login|getParm)|RSAEncrypt|rsaEncrypt|encryptManager/i.test(code))) return 'صفحة دخول هذا الراوتر تستعمل طريقة أخرى، فلم أرسل كلمة المرور. أرسل تقرير الراوتر كاملاً.';
+    var near = at < 0 ? '' : code.slice(Math.max(0, at - 1500), at + 300), pass = env.password;
+    if (/md5\s*\(/i.test(near)) pass = Lab.md5(pass);
+    var word = btoa(unescape(encodeURIComponent((env.user || 'admin') + ':' + pass)));
+    Lab.secret(word);
+    Lab.secret(encodeURIComponent(word));
+    cookie = 'Authorization=' + (/(escape|encodeURIComponent)\s*\(/.test(code.slice(Math.max(0, at - 250), at + 200)) ? encodeURIComponent('Basic ' + word) : 'Basic ' + word);
+    // As its page does: the front page again with the cookie, which then is the menu instead of the sign-in.
+    var after = get('/');
+    if (after.code !== 200 || asks(after.body || '')) {
+      var said = (/(?:httpAutErrorArray|httpAuthErrorArray|authErrorArray|loginError\w*)\s*=\s*[^;]{1,120}/i.exec(after.body || '') || [''])[0];
+      Lab.log('TPCGI refused ' + after.code + ' ' + said + ' | ' + script(after.body || '').slice(0, 1500));
+      return 'لم يقبل الراوتر الدخول. تأكد من اسم المستخدم (غالباً admin) وكلمة المرور، ولا تكرر المحاولة كثيراً حتى لا يقفل الدخول.';
+    }
+    names = self.get('/js/oid_str.js');
+    Lab.log('TPCGI signed in, names ' + names.length);
+    return '';
+  };
+  // act: 1 get, 5 list, 6 list below a parent. Reads only; a name the router does not know gives null.
+  self.ask = function (act, object, fields, parent) {
+    var known = new RegExp('\\b' + object + '\\s*[=:]\\s*["\']?([\\w\\/]+)').exec(names), id = known ? known[1] : object;
+    var a = Lab.http('POST', base + '/cgi?' + act, { 'Referer': base + '/', 'Origin': base, 'Cookie': cookie, 'Content-Type': 'text/plain' },
+      '[' + id + '#' + NONE + '#' + (parent || NONE) + ']0,' + fields.length + '\r\n' + fields.join('\r\n') + '\r\n');
+    var rows = [], error = null, one = null;
+    String(a.body || '').split(/\r?\n/).forEach(function (l) {
+      var m = /^\[([^\]]*)\](-?\d*)/.exec(l), n = l.indexOf('=');
+      if (m && m[1] === 'error') error = Number(m[2]);
+      else if (m) rows.push(one = { stack: m[1] });
+      else if (one && n > 0) one[l.slice(0, n)] = l.slice(n + 1);
+    });
+    rows.forEach(function (x) { Object.keys(x).forEach(function (k) { if (/key|pass|pwd/i.test(k) && x[k].length >= 4) Lab.secret(x[k]); }); });
+    Lab.sleep(100);
+    if (a.code !== 200 || error !== 0) { Lab.log('TPCGI ' + object + ' -> ' + a.code + ' error ' + error); return null; }
+    return rows;
+  };
+  return self;
 }
 
 // The older Tenda pages (seen on one of 2017): /goform with a cookie, not the encrypted sign-in of the RX2 family.
@@ -827,6 +887,94 @@ var CODES = [
       } finally { h.logout(); }
       var good = lines.filter(function (x) { return x.charAt(0) === '✓'; }).length;
       return { ok: true, value: 'نجح ' + good + ' من ' + lines.length + '\n' + lines.join('\n') };
+    }
+  },
+  {
+    // The sign-in and quick check of a TP-Link with "/cgi" pages. The fields are those of its own status.htm,
+    // and the usual ones of this family for the Wi-Fi and the devices.
+    id: 'wr845n-read', step: 'فحص سريع', kind: 'router', devices: /wr845n/i, change: false,
+    run: function (env) {
+      Lab.progress('يدخل إلى الراوتر');
+      var t = TpCgi(env), why = t.login(), lines = [];
+      if (why) return { ok: false, text: why };
+      function add(name, value) { lines.push(value || value === 0 ? '✓ ' + name + ': ' + value : '✗ ' + name); }
+      var info = (t.ask(1, 'IGD_DEV_INFO', ['softwareVersion', 'hardwareVersion', 'upTime']) || [])[0] || {};
+      Lab.log('TPCGI version ' + info.softwareVersion + ' | ' + info.hardwareVersion);
+      add('نوع الراوتر', 'TP-Link ' + ((/WR\d+\w*/i.exec(info.hardwareVersion || '') || ['WR845N'])[0]).toUpperCase());
+      add('الدخول', 'تم');
+      Lab.progress('يقرأ الأجهزة والشبكة');
+      var wifi = (t.ask(5, 'LAN_WLAN', ['SSID', 'X_TP_PreSharedKey', 'beaconType']) || []).filter(function (x) { return x.SSID; });
+      var hosts = t.ask(5, 'LAN_HOST_ENTRY', ['IPAddress', 'MACAddress', 'hostName']);
+      var air = t.ask(6, 'LAN_WLAN_ASSOC_DEV', ['associatedDeviceMACAddress'], '1,1,0,0,0,0');
+      Lab.log('TPCGI devices: list ' + (hosts ? hosts.length : 'none') + ', Wi-Fi ' + (air ? air.length : 'none'));
+      function each(k) { return wifi.map(function (x) { return x[k]; }).filter(function (x, i, a) { return x && a.indexOf(x) === i; }).join('، '); }
+      add('عدد المتصلين', hosts ? hosts.length : null);
+      add('اسم الشبكة', each('SSID'));
+      // Shown on the screen only: the lab hides it wherever it is saved or copied.
+      add('رمز الشبكة', wifi.length && wifi.every(function (x) { return /^none$/i.test(x.beaconType || ''); }) ? 'الشبكة مفتوحة بلا رمز' : each('X_TP_PreSharedKey'));
+      add('مدة تشغيل الجهاز', /^\d+$/.test(info.upTime || '') ? Lab.time(info.upTime) : null);
+      var good = lines.filter(function (x) { return x.charAt(0) === '✓'; }).length;
+      return { ok: true, value: 'نجح ' + good + ' من ' + lines.length + '\n' + lines.join('\n') };
+    }
+  },
+  {
+    // Reading only: the parts of the router's own pages that send its orders, so that nothing is guessed later.
+    id: 'wr845n-orders', step: 'أوامر WR845N', kind: 'router', devices: /wr845n/i, change: false,
+    run: function (env) {
+      Lab.progress('يدخل إلى الراوتر');
+      var t = TpCgi(env), why = t.login();
+      if (why) return { ok: false, text: why + ' لم يتغير شيء.' };
+      Lab.progress('يقرأ صفحات الأوامر');
+      var menu = '', where = '', text = {}, tail = [], found = [], missing = [];
+      ['/frame/menu.htm', '/menu.htm', '/main/menu.htm'].some(function (x) { return (menu = t.get(x)); });
+      var list = (menu.match(/[\w-]+\.htm\b/g) || []).filter(function (x, i, a) { return a.indexOf(x) === i; });
+      Lab.log('TPCGI pages ' + list.join(' '));
+      function page(name) {
+        if (text[name] !== undefined) return text[name];
+        var html = '';
+        (where ? [where] : ['/main/', '/']).some(function (x) { html = t.get(x + name); if (html) where = x; return html; });
+        Lab.sleep(150);
+        return (text[name] = html);
+      }
+      // The parts of a page around what it asks of the router, joined where they touch.
+      function show(step, name, code, words, most) {
+        var spans = [], m, re = new RegExp(words, 'g');
+        while ((m = re.exec(code))) {
+          var from = Math.max(0, m.index - 350), to = Math.min(code.length, m.index + 450), last = spans[spans.length - 1];
+          if (last && from <= last[1]) last[1] = to; else spans.push([from, to]);
+        }
+        var out = spans.map(function (x) { return code.slice(x[0], x[1]); }).join(' ~~ ').slice(0, most);
+        if (!out) return false;
+        for (var i = 0; i < out.length; i += 3500) tail.push('ORDER ' + step + ' [' + name + ' ' + code.length + '] ' + out.slice(i, i + 3500));
+        return true;
+      }
+      var ACT = '\\$\\.(?:act|exe|cgi)\\(';
+      function step(title, match, guess, most, deeper) {
+        var pages = list.filter(function (x) { return match.test(x); });
+        if (!pages.length) pages = guess;
+        var got = false, left = most;
+        for (var i = 0; i < pages.length && i < 5 && left > 200; i++) {
+          var html = page(pages[i]), before = tail.join('').length;
+          if (!html) continue;
+          if (show(title, pages[i], t.script(html), ACT, left)) got = true;
+          left -= tail.join('').length - before;
+          // The page that adds a rule is opened from the list of rules, not from the menu.
+          if (deeper) (html.match(/loadMain\(["'][\w-]+\.htm/g) || []).forEach(function (x) { x = x.replace(/^.*["']/, ''); if (pages.indexOf(x) < 0 && deeper.test(x)) pages.splice(i + 1, 0, x); });
+        }
+        (got ? found : missing).push(title);
+      }
+      var lib = t.get('/js/lib.js').replace(/\s+/g, ' ');
+      show('طريقة الإرسال', 'lib.js', lib, '\\bexe\\s*[:=]\\s*function|/cgi\\?', 1800);
+      step('المتصلون', /^(wlStats|dhcpClient|lanHosts?)\.htm$/i, ['wlStats.htm', 'dhcpClient.htm'], 1500);
+      step('التحديث', /^(softup|cloud\w*|onlineUp\w*)\.htm$/i, ['softup.htm'], 900);
+      step('إعادة تشغيل', /^(restart|reboot)\.htm$/i, ['restart.htm'], 900);
+      step('الربط بالسيرفر', /^cwmp\.htm$/i, ['cwmp.htm'], 2300);
+      step('الإدارة عن بعد', /^(remote|manageCtrl|local)\.htm$/i, ['remote.htm', 'manageCtrl.htm'], 2300);
+      step('الحظر', /^(fwRules|accessCtrl|parentCtrl|wlAcl)\.htm$/i, ['fwRules.htm', 'parentCtrl.htm', 'wlAcl.htm'], 6300, /rule|acl|edit|add|parent/i);
+      // Last in the log, whose end is what a long report keeps.
+      tail.forEach(function (x) { Lab.log(x); });
+      if (!found.length) return { ok: false, text: 'دخلت، لكن لم أجد الأوامر في صفحات الراوتر. لم يتغير شيء. أرسل تقرير الراوتر كاملاً.' };
+      return { ok: true, value: 'قرأت طريقة: ' + found.join('، ') + '. لم يتغير شيء.' + (missing.length ? '\nلم أجد: ' + missing.join('، ') : '') + '\nأرسل تقرير الراوتر كاملاً لأكتب أوامره.' };
     }
   },
   {
@@ -1525,7 +1673,7 @@ var CODES = [
 ];
 
 // Types still to be worked on, shown in «المطلوب».
-var TARGETS = ['Tenda RX2 Pro', 'TP-Link Archer C6', 'TP-Link Archer C80', 'TP-Link WR940N', 'TP-Link Deco', 'Tenda AC6', 'Huawei WS5200', 'Xiaomi', 'Mercusys', 'MikroTik'];
+var TARGETS = ['Tenda RX2 Pro', 'TP-Link Archer C6', 'TP-Link Archer C80', 'TP-Link WR940N', 'TP-Link WR845N', 'TP-Link Deco', 'Tenda AC6', 'Huawei WS5200', 'Xiaomi', 'Mercusys', 'MikroTik'];
 
 // What has been proven on the real devices, by type and step, with where the code is. It is kept here
 // so that a new install of the lab, or cleared results, never lose it. Types and steps only.
@@ -1558,7 +1706,7 @@ var PROVEN = {
   },
   'Tenda AC6': {
     'الدخول': 'المختبر فقط', 'اسم الشبكة': 'المختبر فقط', 'رمز الشبكة': 'المختبر فقط', 'عدد المتصلين': 'المختبر فقط',
-    'إعادة تشغيل': 'المختبر فقط', 'الإدارة عن بعد': 'المختبر فقط'
+    'الحظر': 'المختبر فقط', 'إعادة تشغيل': 'المختبر فقط', 'الإدارة عن بعد': 'المختبر فقط'
   },
   'TP-Link WR940N': {
     'الدخول': 'منقول إلى شموسة', 'اسم الشبكة': 'منقول إلى شموسة', 'رمز الشبكة': 'منقول إلى شموسة', 'عدد المتصلين': 'منقول إلى شموسة',
