@@ -11,7 +11,7 @@
 //      decoRaw(path, payload, plain) (whole answer; only in newer builds), onu(path, body), http(method, url, headers, body), time(seconds), log, sleep, secret, md5,
 //      keep(name, value), kept(name) (remembered on the phone for this router; only in newer builds),
 //      sha256, aesEncrypt(key, iv, text), aesDecrypt(key, iv, base64), progress.
-var CODES_VERSION = '59';
+var CODES_VERSION = '60';
 // Raised together with Codes.BUILD when the screens change, so an older app says that it needs a new build.
 var LAB_BUILD = 10;
 
@@ -345,6 +345,56 @@ function TpCgi(env) {
   return self;
 }
 
+// The Tenda "Web Master" pages (seen on an AC19): the sign-in takes a user name and a password. How the password is
+// written is read from the router's own login.js, and it is sent once: a wrong form made its web server stop answering.
+function TendaMaster(env) {
+  var base = 'http://' + env.host, self = {};
+  function get(path) { return Lab.http('GET', base + path, { 'Referer': base + '/main.html', 'X-Requested-With': 'XMLHttpRequest' }); }
+  function post(path, body) { return Lab.http('POST', base + path, { 'Referer': base + '/login.html', 'Origin': base, 'X-Requested-With': 'XMLHttpRequest', 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' }, body); }
+  self.file = function (path) { var a = get(path); return a.code === 200 && !/<h2>Access Error|js\/login\.js/.test(a.body || '') ? a.body || '' : ''; };
+  // One reading of its pages; anything that is not an answer in JSON gives null.
+  self.json = function (name) {
+    var a = get('/goform/' + name + '?' + Math.random());
+    Lab.sleep(150);
+    try { var o = a.code === 200 ? JSON.parse(a.body) : null; learn(o); return o; } catch (e) { return null; }
+  };
+  function learn(o) { if (o && typeof o === 'object') Object.keys(o).forEach(function (k) { if (o[k] && typeof o[k] === 'object') learn(o[k]); else if (/pwd|pass|key|psk/i.test(k) && String(o[k]).length >= 4) Lab.secret(String(o[k])); }); }
+  self.show = function (o) { return JSON.stringify(o, function (k, v) { return v && typeof v !== 'object' && /pwd|pass|key|psk|user|account/i.test(k) ? '***' : v; }); };
+  function state() { try { return JSON.parse(post('/goform/getLoginInfo', 'random=' + Math.random()).body); } catch (e) { return {}; } }
+  function inside() { return /<\w/.test(self.file('/main.html')); }
+  // Empty when signed in, or the reason in words.
+  self.login = function () {
+    if (inside()) { Lab.log('AC19 already signed in'); return ''; }
+    var page = get('/login.html').body || '', src = (/src\s*=\s*["']\.?\/?(js\/login\.js[^"']*)/.exec(page) || [])[1];
+    if (!src) return 'لم تظهر صفحة الدخول المعروفة لهذا الراوتر، فلم أرسل كلمة المرور.';
+    var code = get('/' + src).body || '', part = /getSubmitData\s*=\s*function[\s\S]{0,500}/.exec(code), way = part && /password\s*:\s*([\w$.]+)\s*\(/.exec(part[0]);
+    var name = way ? way[1] : '', to = (/PageService\(\s*["']([^"']+)["']/.exec(code) || [])[1] || '/login/Auth', word = '';
+    Lab.log('AC19 sign-in: the word is made by ' + name + ', sent to ' + to);
+    if (/md5/i.test(name)) word = Lab.md5(env.password);
+    else if (/getPassword$/.test(name)) word = env.password;
+    else if (/base64|b64/i.test(name)) word = btoa(unescape(encodeURIComponent(env.password)));
+    if (!word || !/username\s*:/.test(part[0])) {
+      Lab.log('AC19 login script: ' + code.replace(/\s+/g, ' ').slice(0, 3800));
+      return 'لم أعرف كيف تكتب صفحة الراوتر كلمة المرور، فلم أرسلها. أرسل تقرير هذه المحاولة.';
+    }
+    var before = state();
+    if (String(before.isLocked) === '1') return 'الراوتر أقفل الدخول مؤقتاً بعد محاولات كثيرة. انتظر ثم جرّب.';
+    if (before.leftTimes !== undefined && Number(before.leftTimes) <= 2) return 'بقيت للراوتر ' + before.leftTimes + ' محاولات قبل أن يقفل الدخول، فلم أرسل شيئاً. ادخل من صفحة الراوتر أولاً.';
+    var box = (page.match(/<input\b[^>]*>/gi) || []).filter(function (x) { return /\bid\s*=\s*["']username["']/i.test(x); })[0] || '';
+    var user = (/\bvalue\s*=\s*["']([^"']+)["']/i.exec(box) || [])[1] || env.user || 'admin';
+    Lab.secret(word);
+    var a = null, lost = '';
+    try { a = post(to.charAt(0) === '/' ? to : '/' + to, 'username=' + encodeURIComponent(user) + '&password=' + encodeURIComponent(word)); } catch (e) { lost = String(e.message).slice(0, 100); }
+    Lab.log('AC19 sign-in answer ' + (a ? a.code + ' ' + ((a.headers || {}).location || '') + ' ' + String(a.body || '').slice(0, 80) : lost));
+    if (lost) return 'قطع الراوتر الاتصال عند الدخول (' + lost + '). لا تكرر المحاولة. إذا لم تفتح صفحته، فأطفئه وشغّله، ثم أرسل التقرير.';
+    if (inside()) return '';
+    var after = state();
+    if (Number(after.leftTimes) < Number(before.leftTimes)) return 'كلمة المرور غير صحيحة. بقيت ' + after.leftTimes + ' محاولات.';
+    return 'لم يقبل الراوتر الدخول. لا تكرر المحاولة، وأرسل التقرير.';
+  };
+  return self;
+}
+
 // The older Tenda pages (seen on one of 2017): /goform with a cookie, not the encrypted sign-in of the RX2 family.
 // null means a newer one. Nothing here writes to the router apart from the sign-in itself.
 function OldTenda(env) {
@@ -373,6 +423,8 @@ function OldTenda(env) {
   self.enter = function () {
     // Newer builds of the lab bring their own open sign-in along; this router refuses a second one.
     if (self.read('internetStatus').internetStatus) { Lab.log('OLD TENDA already signed in'); return true; }
+    // The AC19's kind wants a user name too; a password alone made its web server stop answering.
+    if (/Tenda Web Master/i.test(first)) { Lab.log('OLD TENDA: this page wants a user name, nothing sent'); return false; }
     var ways = [btoa(unescape(encodeURIComponent(env.password))), Lab.md5(env.password), env.password];
     for (var i = 0; i < ways.length; i++) {
       Lab.secret(ways[i]);
@@ -742,13 +794,20 @@ function serverLink(env) {
     (!already && was && was !== now[f.url] ? '\nمُسح السيرفر السابق: ' + site(was) + '، وهو محفوظ لـ«إلغاء الربط».' : '') };
 }
 
+function later(id, step) {
+  var text = 'لم أكتب أمر «' + step + '» لـ AC19 بعد، فلم يُرسل شيء. شغّل «أوامر AC19» وأرسل التقرير.';
+  var c = { id: id, step: step, kind: 'router', devices: /tenda\s*ac19\b/i, change: true, run: function () { return { ok: false, text: text }; } };
+  if (step === 'الحظر') c.list = c.run;
+  return c;
+}
+
 var CODES = [
   {
-    id: 'server-link', step: 'الربط بالسيرفر', kind: 'router', devices: /archer|c80|deco|tenda(?!\s*ac6\b)/i, change: true,
+    id: 'server-link', step: 'الربط بالسيرفر', kind: 'router', devices: /archer|c80|deco|tenda(?!\s*ac(?:6|19)\b)/i, change: true,
     run: function (env) { return serverLink(env); }
   },
   {
-    id: 'tr069-check', step: 'فحص TR-069', kind: 'router', devices: /archer|c80|deco|tenda/i, change: false,
+    id: 'tr069-check', step: 'فحص TR-069', kind: 'router', devices: /archer|c80|deco|tenda(?!\s*ac19\b)/i, change: false,
     run: function (env) { return tr069(env); }
   },
   {
@@ -1357,7 +1416,7 @@ var CODES = [
   {
     // Reading only: the model, and the router's own orders for what the lab cannot do yet on the older Tenda
     // pages. They are taken from its scripts, so that nothing is guessed when the writing codes are made.
-    id: 'tenda-old-orders', step: 'أوامر تيندا القديم', kind: 'router', devices: /tenda(?!\s*(rx|tx|be|ex|mx)\d)/i, change: false,
+    id: 'tenda-old-orders', step: 'أوامر تيندا القديم', kind: 'router', devices: /tenda(?!\s*(?:(?:rx|tx|be|ex|mx)\d|ac19\b))/i, change: false,
     run: function (env) {
       Lab.progress('يدخل إلى الراوتر');
       var old = OldTenda(env);
@@ -1406,6 +1465,77 @@ var CODES = [
       };
     }
   },
+  {
+    // The sign-in and first readings of an AC19. Only readings that its own scripts use are asked for.
+    id: 'ac19-read', step: 'فحص سريع', kind: 'router', devices: /tenda\s*ac19\b/i, change: false,
+    run: function (env) {
+      Lab.progress('يدخل إلى الراوتر');
+      var t = TendaMaster(env), why = t.login(), lines = [], flat = [], data = {};
+      if (why) return { ok: false, text: why };
+      function add(name, value) { lines.push(value || value === 0 ? '✓ ' + name + ': ' + value : '✗ ' + name); }
+      Lab.progress('يقرأ الأجهزة والشبكة');
+      var code = ['main', 'wrl_ssid_pwd', 'online_list', 'system_status'].map(function (x) { Lab.sleep(150); return t.file('/js/' + x + '.js'); }).join('\n');
+      ['GetRouterStatus', 'WifiBasicGet', 'GetSystemStatus', 'GetSysStatus', 'getOnlineList'].forEach(function (x) { if (code.indexOf('goform/' + x) >= 0) data[x] = t.json(x); });
+      Lab.log('AC19 readings its scripts name: ' + (code.match(/goform\/\w+/g) || []).filter(function (x, i, a) { return a.indexOf(x) === i; }).join(' ').replace(/goform\//g, ''));
+      Object.keys(data).forEach(function (x) { Lab.log('AC19 ' + x + ' ' + (data[x] ? t.show(data[x]).slice(0, 2500) : 'no answer')); });
+      (function walk(o) { Object.keys(o || {}).forEach(function (k) { if (o[k] && typeof o[k] === 'object') walk(o[k]); else flat.push([k, String(o[k] === null || o[k] === undefined ? '' : o[k])]); }); })(data);
+      function each(re) { return flat.filter(function (x) { return re.test(x[0]) && x[1]; }).map(function (x) { return x[1]; }).filter(function (x, i, a) { return a.indexOf(x) === i; }); }
+      var up = each(/^(adv_?)?(run|up|sysRun|sysUp|running|system_?up)_?time$/i)[0], list = data.getOnlineList, count = each(/^clientNum$/i)[0];
+      add('نوع الراوتر', 'Tenda AC19');
+      add('الدخول', 'تم');
+      add('عدد المتصلين', /^\d+$/.test(count || '') ? Number(count) : Array.isArray(list) ? list.length : null);
+      add('اسم الشبكة', each(/^(wrl|wifi)?_?ssid_?(5g|24g|2g)?$/i).join('، '));
+      // Shown on the screen only: the lab hides it wherever it is saved or copied.
+      add('رمز الشبكة', each(/^(wrl|wifi)_?(pwd|password|key)_?(5g|24g|2g)?$/i).join('، '));
+      add('مدة تشغيل الجهاز', up ? (/^\d+$/.test(up) ? Lab.time(up) : up) : null);
+      var good = lines.filter(function (x) { return x.charAt(0) === '✓'; }).length;
+      return { ok: true, value: 'نجح ' + good + ' من ' + lines.length + '\n' + lines.join('\n') };
+    }
+  },
+  {
+    // Reading only: the parts of the AC19's own scripts that send its orders, so that nothing is guessed later.
+    id: 'ac19-orders', step: 'أوامر AC19', kind: 'router', devices: /tenda\s*ac19\b/i, change: false,
+    run: function (env) {
+      Lab.progress('يدخل إلى الراوتر');
+      var t = TendaMaster(env), why = t.login(), tail = [], found = [], missing = [], seen = '';
+      if (why) return { ok: false, text: why + ' لم يتغير شيء.' };
+      Lab.progress('يقرأ ملفات الأوامر');
+      function clean(code) { return code.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/^\s*\/\/.*$/gm, ' ').replace(/\s+/g, ' '); }
+      function step(title, names, words, most) {
+        var got = false, left = most;
+        names.forEach(function (x) {
+          if (left < 300) return;
+          var code = clean(t.file('/js/' + x + '.js')), spans = [], m, re = new RegExp(words, 'g');
+          Lab.sleep(150);
+          // A page can carry its script in itself.
+          if (!code) { var html = t.file('/' + x + '.html'); code = clean((html.match(/<script\b[^>]*>[\s\S]*?<\/script>/gi) || []).join(' ').replace(/<\/?script[^>]*>/gi, ' ')); }
+          seen += ' ' + code;
+          while ((m = re.exec(code))) {
+            var from = Math.max(0, m.index - 700), to = Math.min(code.length, m.index + 600), last = spans[spans.length - 1];
+            if (last && from <= last[1]) last[1] = to; else spans.push([from, to]);
+          }
+          var out = spans.map(function (y) { return code.slice(y[0], y[1]); }).join(' ~~ ').slice(0, left);
+          if (!out) return;
+          got = true;
+          left -= out.length;
+          for (var i = 0; i < out.length; i += 3500) tail.push('ORDER ' + title + ' [' + x + ' ' + code.length + '] ' + out.slice(i, i + 3500));
+        });
+        (got ? found : missing).push(title);
+      }
+      step('إعادة تشغيل', ['system_reboot'], 'goform/', 1500);
+      step('التحديث', ['directupgrade', 'system_upgrade'], 'goform/', 3800);
+      step('الإدارة عن بعد', ['remote_web'], 'goform/', 3000);
+      step('الحظر', ['online_list', 'mac_filter', 'net_control'], 'goform/', 5500);
+      // How they stand now, for the codes that will read them back.
+      ['GetRemoteWebCfg', 'getOnlineList', 'getBlackRuleList', 'GetSystemStatus'].forEach(function (x) { if (seen.indexOf('goform/' + x) >= 0) { var o = t.json(x); tail.push('ORDER now ' + x + ' ' + (o ? t.show(o).slice(0, 700) : 'no answer')); } });
+      // Last in the log, whose end is what a long report keeps.
+      tail.forEach(function (x) { Lab.log(x); });
+      if (!found.length) return { ok: false, text: 'دخلت، لكن لم أجد الأوامر في ملفات الراوتر. لم يتغير شيء. أرسل تقرير الراوتر كاملاً.' };
+      return { ok: true, value: 'قرأت طريقة: ' + found.join('، ') + '. لم يتغير شيء.' + (missing.length ? '\nلم أجد: ' + missing.join('، ') : '') + '\nأرسل تقرير الراوتر كاملاً لأكتب أوامره.' };
+    }
+  },
+  // Until its own orders are written, these keep the lab's older ways, and their sign-in, away from the AC19.
+  later('ac19-restart', 'إعادة تشغيل'), later('ac19-block', 'الحظر'), later('ac19-update', 'التحديث'), later('ac19-remote', 'الإدارة عن بعد'),
   {
     // The restart button of the AC6's own page (system.js): one order, answered with errCode 100.
     id: 'tenda-ac6-restart', step: 'إعادة تشغيل', kind: 'router', devices: /tenda\s*ac6\b/i, change: true,
@@ -1626,7 +1756,7 @@ var CODES = [
   },
   {
     // Seen in the RX2 Pro's own Router Info page (routerInfo.js): systemCfg.runTime.
-    id: 'tenda-runtime', step: 'مدة تشغيل الجهاز', kind: 'router', devices: /tenda(?!\s*ac6\b)/i, change: false,
+    id: 'tenda-runtime', step: 'مدة تشغيل الجهاز', kind: 'router', devices: /tenda(?!\s*ac(?:6|19)\b)/i, change: false,
     run: function (env) {
       var old = OldTenda(env);
       if (old) {
@@ -1888,7 +2018,7 @@ var CODES = [
 ];
 
 // Types still to be worked on, shown in «المطلوب».
-var TARGETS = ['Tenda RX2 Pro', 'TP-Link Archer C6', 'TP-Link Archer C80', 'TP-Link WR940N', 'TP-Link WR845N', 'TP-Link Deco', 'Tenda AC6', 'Huawei WS5200', 'Xiaomi', 'Mercusys', 'MikroTik'];
+var TARGETS = ['Tenda RX2 Pro', 'TP-Link Archer C6', 'TP-Link Archer C80', 'TP-Link WR940N', 'TP-Link WR845N', 'TP-Link Deco', 'Tenda AC6', 'Tenda AC19', 'Huawei WS5200', 'Xiaomi', 'Mercusys', 'MikroTik'];
 
 // What has been proven on the real devices, by type and step, with where the code is. It is kept here
 // so that a new install of the lab, or cleared results, never lose it. Types and steps only.
@@ -1963,6 +2093,8 @@ var SKIP = [
   // The WR845N (0.9.1 3.16) updates from a file only, and its own switches leave TR-069 (INCLUDE_CWMP) out.
   { kind: 'router', devices: /wr845n/i, step: 'التحديث' },
   { kind: 'router', devices: /wr845n/i, step: 'الربط بالسيرفر' },
+  // The AC19's own switches (macro_config.js) say CONFIG_CWMPD="n".
+  { kind: 'router', devices: /tenda\s*ac19\b/i, step: 'الربط بالسيرفر' },
   // Only by its own button, never in a quick check.
   { kind: 'router', devices: /tenda/i, step: 'أوامر تيندا القديم' },
   { kind: 'router', devices: /deco/i, step: 'مدة تشغيل الجهاز' },
