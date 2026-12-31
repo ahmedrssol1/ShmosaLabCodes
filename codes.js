@@ -11,7 +11,7 @@
 //      decoRaw(path, payload, plain) (whole answer; only in newer builds), onu(path, body), http(method, url, headers, body), time(seconds), log, sleep, secret, md5,
 //      keep(name, value), kept(name) (remembered on the phone for this router; only in newer builds),
 //      sha256, aesEncrypt(key, iv, text), aesDecrypt(key, iv, base64), progress.
-var CODES_VERSION = '61';
+var CODES_VERSION = '62';
 // Raised together with Codes.BUILD when the screens change, so an older app says that it needs a new build.
 var LAB_BUILD = 10;
 
@@ -349,7 +349,11 @@ function TpCgi(env) {
 // written is read from the router's own login.js, and it is sent once: a wrong form made its web server stop answering.
 function TendaMaster(env) {
   var base = 'http://' + env.host, self = {};
-  function get(path) { return Lab.http('GET', base + path, { 'Referer': base + '/main.html', 'X-Requested-With': 'XMLHttpRequest' }); }
+  // A reading that was lost for a moment is asked again; an order never is.
+  function get(path) {
+    function once() { return Lab.http('GET', base + path, { 'Referer': base + '/main.html', 'X-Requested-With': 'XMLHttpRequest' }); }
+    try { return once(); } catch (e) { Lab.sleep(3000); return once(); }
+  }
   function post(path, body) { return Lab.http('POST', base + path, { 'Referer': base + '/login.html', 'Origin': base, 'X-Requested-With': 'XMLHttpRequest', 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' }, body); }
   self.file = function (path) { var a = get(path); return a.code === 200 && !/<h2>Access Error|js\/login\.js/.test(a.body || '') ? a.body || '' : ''; };
   // One reading of its pages; anything that is not an answer in JSON gives null.
@@ -1621,10 +1625,13 @@ var CODES = [
       var t = TendaMaster(env), why = t.login();
       if (why) return no(why + KEPT);
       Lab.progress('يقرأ الأجهزة والمحظورين');
+      var names = {};
+      try { names = JSON.parse(Lab.kept('ac19-names') || '{}') || {}; } catch (e) { names = {}; }
       function read() {
         var on = t.json('getOnlineList'), off = t.json('getBlackRuleList');
         if (!Array.isArray(on) || !on.length || !on[0].localhostMac || !Array.isArray(off)) return null;
-        function one(x) { return { name: x.devName || norm(x.deviceId), ip: x.ip || '', mac: norm(x.deviceId) }; }
+        // The black list has no names, so the name is kept on the phone when a device is blocked.
+        function one(x) { return { name: x.devName || names[norm(x.deviceId)] || norm(x.deviceId), ip: x.ip || '', mac: norm(x.deviceId) }; }
         var black = off.map(one).filter(function (x) { return MAC.test(x.mac); });
         return {
           type: on[0].macFilterType, me: norm(on[0].localhostMac), black: black, held: function (m) { return black.some(function (x) { return x.mac === m; }); },
@@ -1665,6 +1672,8 @@ var CODES = [
       }
       if (!now) return no('أُرسل الأمر (' + said + ')، ولم أستطع قراءة القائمة بعده. افتح «الحظر» بعد دقيقة لترى الحالة.');
       if (now.held(mac) !== block) return no('لم يقبل الراوتر التغيير (' + said + ').');
+      if (block) names[mac] = name; else delete names[mac];
+      try { Lab.keep('ac19-names', JSON.stringify(names)); } catch (e) { }
       return { ok: true, value: (block ? 'حُظر ' : 'أُلغي حظر ') + name + '، وقرأت ذلك من الراوتر بعد الحفظ.' + (block ? ' جرّب على ذلك الجهاز: هل انقطع الإنترنت؟ وهل بقي متصلاً بالواي فاي؟' : '') };
     }
   },
@@ -2210,6 +2219,10 @@ var PROVEN = {
   'Tenda AC6': {
     'الدخول': 'المختبر فقط', 'اسم الشبكة': 'المختبر فقط', 'رمز الشبكة': 'المختبر فقط', 'عدد المتصلين': 'المختبر فقط',
     'الحظر': 'المختبر فقط', 'إعادة تشغيل': 'المختبر فقط', 'الإدارة عن بعد': 'المختبر فقط'
+  },
+  'Tenda AC19': {
+    'الدخول': 'المختبر فقط', 'اسم الشبكة': 'المختبر فقط', 'رمز الشبكة': 'المختبر فقط', 'عدد المتصلين': 'المختبر فقط',
+    'مدة تشغيل الجهاز': 'المختبر فقط', 'الحظر': 'المختبر فقط', 'إعادة تشغيل': 'المختبر فقط', 'الإدارة عن بعد': 'المختبر فقط'
   },
   'TP-Link WR845N': {
     'الدخول': 'المختبر فقط', 'اسم الشبكة': 'المختبر فقط', 'رمز الشبكة': 'المختبر فقط', 'عدد المتصلين': 'المختبر فقط',
