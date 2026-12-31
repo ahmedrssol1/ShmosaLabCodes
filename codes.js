@@ -11,7 +11,7 @@
 //      decoRaw(path, payload, plain) (whole answer; only in newer builds), onu(path, body), http(method, url, headers, body), time(seconds), log, sleep, secret, md5,
 //      keep(name, value), kept(name) (remembered on the phone for this router; only in newer builds),
 //      sha256, aesEncrypt(key, iv, text), aesDecrypt(key, iv, base64), progress.
-var CODES_VERSION = '45';
+var CODES_VERSION = '46';
 // Raised together with Codes.BUILD when the screens change, so an older app says that it needs a new build.
 var LAB_BUILD = 9;
 
@@ -264,10 +264,20 @@ function Huawei(env) {
 // pages say of it, where its setting is kept, and whether a server is set. Server names are shown without their
 // path, and user names and passwords never.
 function tr069(env) {
-  var base = 'http://' + env.host, word = /tr-?069|cwmp/i, own = /^(archer|tp-link archer)|c80|c6\b/i;
-  var state = {}, notes = [], seen = false;
+  // A Deco serves its pages over https only, and answers http with a redirect. Builds up to 278ef31 do not take
+  // its own certificate here, so it is also asked through its signed-in session below.
+  var base = (/deco/i.test(env.device) ? 'https://' : 'http://') + env.host, word = /tr-?069|cwmp/i, own = /^(archer|tp-link archer)|c80|c6\b/i;
+  var state = {}, notes = [], seen = false, opened = 0, unread = [];
   function get(path) {
-    try { var a = Lab.http('GET', base + path, { 'Referer': base + '/' }); return Number(a.code) === 200 ? a.body || '' : ''; } catch (e) { return ''; }
+    var why;
+    try {
+      var a = Lab.http('GET', base + path, { 'Referer': base + '/' });
+      if (Number(a.code) === 200) { opened++; return a.body || ''; }
+      why = a.code;
+    } catch (e) { why = e.message; }
+    // A page that is not there is an answer; anything else means that it was not read.
+    if (why !== 404) unread.push(why);
+    return '';
   }
   // The places in a page's code that speak of it, short enough for one report.
   function around(name, code, most) {
@@ -296,17 +306,27 @@ function tr069(env) {
   if (/deco/i.test(env.device)) {
     Lab.progress('يقرأ صفحة TR-069 في الديكو');
     var forms = {};
-    ['models', 'controllers', 'stores', 'views'].forEach(function (part) {
+    ['models', 'controllers', 'stores', 'views', 'script', 'main'].forEach(function (part) {
       var path = '/webpages/modules/advanced/system/cwmp/' + part + '.js', code = get(path);
       if (!code || /<html/i.test(code)) return;
       seen = true;
       Lab.log('TR069 FILE ' + path + ' ' + code.length + ': ' + code.replace(/\s+/g, ' ').slice(0, 5000));
       (code.match(/admin\/[\w\/]+\?form=\w+/g) || []).forEach(function (x) { forms[x] = 1; });
     });
-    Object.keys(forms).filter(function (x) { return word.test(x); }).slice(0, 4).forEach(function (path) {
+    // What it says of its own parts, and the usual places of the setting: reading only.
+    try {
+      var parts = Lab.decoRaw('admin/component_control?form=switch_list', { operation: 'read' }, false);
+      Lab.log('TR069 DECO parts ' + JSON.stringify(parts).slice(0, 1500));
+    } catch (e) { }
+    if (!Object.keys(forms).some(function (x) { return word.test(x); })) ['admin/cwmp?form=setting', 'admin/cwmp?form=cwmp', 'admin/cwmp?form=config', 'admin/cwmp?form=settings', 'admin/system?form=cwmp', 'admin/tr069?form=setting'].forEach(function (x) { forms[x] = 1; });
+    Object.keys(forms).filter(function (x) { return word.test(x); }).slice(0, 6).forEach(function (path) {
       var a = {};
-      try { a = Lab.decoRaw(path, { operation: 'read' }, false); } catch (e) { notes.push(path + ': ' + e.message); }
-      if (Number(a.error_code) === 0 && a.result) flat(a.result, ''); else notes.push(path + ' error ' + a.error_code);
+      // Some of its pages send this without encryption.
+      [false, true].forEach(function (plain) {
+        if (Number(a.error_code) === 0) return;
+        try { a = Lab.decoRaw(path, { operation: 'read' }, plain) || {}; } catch (e) { notes.push(path + ': ' + e.message); }
+      });
+      if (Number(a.error_code) === 0 && a.result) { seen = true; notes.push('مكانه ' + path); flat(a.result, ''); } else notes.push(path + ' error ' + a.error_code);
     });
   } else if (/tenda/i.test(env.device)) {
     Lab.progress('يقرأ ملفات تيندا');
@@ -355,6 +375,7 @@ function tr069(env) {
   }
   var lines = Object.keys(state).slice(0, 30).map(function (k) { return k + ': ' + state[k]; });
   Lab.log('TR069 state ' + lines.join(' | ') + ' || ' + notes.join(' | '));
+  if (!seen && !opened && unread.length) return { ok: false, text: 'لم أستطع قراءة صفحات الراوتر، فلا أعرف هل TR-069 موجود فيه. لم يتغير شيء. (' + unread.filter(function (x, i, l) { return l.indexOf(x) === i; }).join('، ').slice(0, 160) + ')' + (notes.length ? '\n' + notes.join('\n') : '') };
   if (!seen) return { ok: true, value: 'لم أجد TR-069 مفتوحاً في هذا الراوتر. لم يتغير شيء.' + (notes.length ? '\n' + notes.join('\n') : '') };
   var server = Object.keys(state).filter(function (k) { return /url|server|acs/i.test(k) && /^[a-z]+:\/\//i.test(state[k]); })[0];
   return {
