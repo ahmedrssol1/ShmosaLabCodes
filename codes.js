@@ -11,7 +11,7 @@
 //      decoRaw(path, payload, plain) (whole answer; only in newer builds), onu(path, body), http(method, url, headers, body), time(seconds), log, sleep, secret, md5,
 //      keep(name, value), kept(name) (remembered on the phone for this router; only in newer builds),
 //      sha256, aesEncrypt(key, iv, text), aesDecrypt(key, iv, base64), progress.
-var CODES_VERSION = '60';
+var CODES_VERSION = '61';
 // Raised together with Codes.BUILD when the screens change, so an older app says that it needs a new build.
 var LAB_BUILD = 10;
 
@@ -354,11 +354,18 @@ function TendaMaster(env) {
   self.file = function (path) { var a = get(path); return a.code === 200 && !/<h2>Access Error|js\/login\.js/.test(a.body || '') ? a.body || '' : ''; };
   // One reading of its pages; anything that is not an answer in JSON gives null.
   self.json = function (name) {
-    var a = get('/goform/' + name + '?' + Math.random());
+    var a = get('/goform/' + name + (name.indexOf('?') < 0 ? '?' : '') + Math.random());
     Lab.sleep(150);
     try { var o = a.code === 200 ? JSON.parse(a.body) : null; learn(o); return o; } catch (e) { return null; }
   };
   function learn(o) { if (o && typeof o === 'object') Object.keys(o).forEach(function (k) { if (o[k] && typeof o[k] === 'object') learn(o[k]); else if (/pwd|pass|key|psk/i.test(k) && String(o[k]).length >= 4) Lab.secret(String(o[k])); }); }
+  // A form of its pages, answered with errCode; null when the answer is something else.
+  self.send = function (name, body) {
+    var a = post('/goform/' + name, body), n = null;
+    try { n = Number(JSON.parse(a.body).errCode); } catch (e) { }
+    Lab.log('AC19 ' + name + ' answer ' + a.code + ' errCode ' + n);
+    return { code: a.code, err: n };
+  };
   self.show = function (o) { return JSON.stringify(o, function (k, v) { return v && typeof v !== 'object' && /pwd|pass|key|psk|user|account/i.test(k) ? '***' : v; }); };
   function state() { try { return JSON.parse(post('/goform/getLoginInfo', 'random=' + Math.random()).body); } catch (e) { return {}; } }
   function inside() { return /<\w/.test(self.file('/main.html')); }
@@ -792,13 +799,6 @@ function serverLink(env) {
     (unseen(now) ? '\nلا يعرض الراوتر الباسورد، فلم أتأكد منه.' : '') +
     (noTime(now) ? '\nلا يعرض الراوتر كل كم يرسل، فلم أتأكد أنها 5 دقائق.' : '') +
     (!already && was && was !== now[f.url] ? '\nمُسح السيرفر السابق: ' + site(was) + '، وهو محفوظ لـ«إلغاء الربط».' : '') };
-}
-
-function later(id, step) {
-  var text = 'لم أكتب أمر «' + step + '» لـ AC19 بعد، فلم يُرسل شيء. شغّل «أوامر AC19» وأرسل التقرير.';
-  var c = { id: id, step: step, kind: 'router', devices: /tenda\s*ac19\b/i, change: true, run: function () { return { ok: false, text: text }; } };
-  if (step === 'الحظر') c.list = c.run;
-  return c;
 }
 
 var CODES = [
@@ -1476,6 +1476,17 @@ var CODES = [
       Lab.progress('يقرأ الأجهزة والشبكة');
       var code = ['main', 'wrl_ssid_pwd', 'online_list', 'system_status'].map(function (x) { Lab.sleep(150); return t.file('/js/' + x + '.js'); }).join('\n');
       ['GetRouterStatus', 'WifiBasicGet', 'GetSystemStatus', 'GetSysStatus', 'getOnlineList'].forEach(function (x) { if (code.indexOf('goform/' + x) >= 0) data[x] = t.json(x); });
+      // The page of the Wi-Fi name and key brings its own script, whose name is read from it.
+      var page = (/["']wrl_ssid_pwd["']\s*:[^;]{0,120}?["']([\w.-]+\.html)["']/.exec(code) || [])[1] || 'wrl_ssid_pwd.html', html = t.file('/' + page), own = html;
+      (html.match(/src\s*=\s*["'][^"'?]+\.js/gi) || []).forEach(function (x) {
+        x = x.replace(/^src\s*=\s*["']\.?\/?/i, '');
+        if (/libs\/|lang\/|macro_config|public|reasy/i.test(x)) return;
+        Lab.sleep(150);
+        own += '\n' + t.file('/' + x);
+      });
+      var asks = (own.match(/goform\/\w+/g) || []).map(function (x) { return x.slice(7); }).filter(function (x, i, a) { return a.indexOf(x) === i; });
+      Lab.log('AC19 Wi-Fi page ' + page + ' ' + html.length + ', scripts ' + (html.match(/src\s*=\s*["'][^"'?]+\.js/gi) || []).join(' ') + ', asks ' + asks.join(' '));
+      asks.filter(function (x) { return /^get|get$/i.test(x) && !/guest/i.test(x) && !data[x]; }).slice(0, 3).forEach(function (x) { data[x] = t.json(x); });
       Lab.log('AC19 readings its scripts name: ' + (code.match(/goform\/\w+/g) || []).filter(function (x, i, a) { return a.indexOf(x) === i; }).join(' ').replace(/goform\//g, ''));
       Object.keys(data).forEach(function (x) { Lab.log('AC19 ' + x + ' ' + (data[x] ? t.show(data[x]).slice(0, 2500) : 'no answer')); });
       (function walk(o) { Object.keys(o || {}).forEach(function (k) { if (o[k] && typeof o[k] === 'object') walk(o[k]); else flat.push([k, String(o[k] === null || o[k] === undefined ? '' : o[k])]); }); })(data);
@@ -1484,9 +1495,9 @@ var CODES = [
       add('نوع الراوتر', 'Tenda AC19');
       add('الدخول', 'تم');
       add('عدد المتصلين', /^\d+$/.test(count || '') ? Number(count) : Array.isArray(list) ? list.length : null);
-      add('اسم الشبكة', each(/^(wrl|wifi)?_?ssid_?(5g|24g|2g)?$/i).join('، '));
+      add('اسم الشبكة', each(/^(?:(?:wrl|wifi|adv_wrl)?_?ssid_?(?:5g|24g|2g)?|wl(?:24|5)gName)$/i).join('، '));
       // Shown on the screen only: the lab hides it wherever it is saved or copied.
-      add('رمز الشبكة', each(/^(wrl|wifi)_?(pwd|password|key)_?(5g|24g|2g)?$/i).join('، '));
+      add('رمز الشبكة', each(/^(?:wrl|wifi|wl)_?(?:24g|5g)?_?(?:pwd|password|key)_?(?:5g|24g|2g)?$/i).join('، '));
       add('مدة تشغيل الجهاز', up ? (/^\d+$/.test(up) ? Lab.time(up) : up) : null);
       var good = lines.filter(function (x) { return x.charAt(0) === '✓'; }).length;
       return { ok: true, value: 'نجح ' + good + ' من ' + lines.length + '\n' + lines.join('\n') };
@@ -1501,7 +1512,7 @@ var CODES = [
       if (why) return { ok: false, text: why + ' لم يتغير شيء.' };
       Lab.progress('يقرأ ملفات الأوامر');
       function clean(code) { return code.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/^\s*\/\/.*$/gm, ' ').replace(/\s+/g, ' '); }
-      function step(title, names, words, most) {
+      function step(title, names, words, most, after) {
         var got = false, left = most;
         names.forEach(function (x) {
           if (left < 300) return;
@@ -1511,7 +1522,7 @@ var CODES = [
           if (!code) { var html = t.file('/' + x + '.html'); code = clean((html.match(/<script\b[^>]*>[\s\S]*?<\/script>/gi) || []).join(' ').replace(/<\/?script[^>]*>/gi, ' ')); }
           seen += ' ' + code;
           while ((m = re.exec(code))) {
-            var from = Math.max(0, m.index - 700), to = Math.min(code.length, m.index + 600), last = spans[spans.length - 1];
+            var from = Math.max(0, m.index - (after ? 60 : 700)), to = Math.min(code.length, m.index + (after || 600)), last = spans[spans.length - 1];
             if (last && from <= last[1]) last[1] = to; else spans.push([from, to]);
           }
           var out = spans.map(function (y) { return code.slice(y[0], y[1]); }).join(' ~~ ').slice(0, left);
@@ -1522,10 +1533,10 @@ var CODES = [
         });
         (got ? found : missing).push(title);
       }
-      step('إعادة تشغيل', ['system_reboot'], 'goform/', 1500);
-      step('التحديث', ['directupgrade', 'system_upgrade'], 'goform/', 3800);
-      step('الإدارة عن بعد', ['remote_web'], 'goform/', 3000);
-      step('الحظر', ['online_list', 'mac_filter', 'net_control'], 'goform/', 5500);
+      // The other orders are written already (below): what is left is the installing of an update.
+      step('الحظر', ['online_list'], 'function (?:getBlackList|delBlack\\w*|initBlackList)', 3500, 1200);
+      step('الإدارة عن بعد', ['remote_web'], 'getSubmitData', 1800, 1500);
+      step('التحديث', ['directupgrade'], 'function (?:queryUpgradeStatus|dowloadSoft)', 9000, 6500);
       // How they stand now, for the codes that will read them back.
       ['GetRemoteWebCfg', 'getOnlineList', 'getBlackRuleList', 'GetSystemStatus'].forEach(function (x) { if (seen.indexOf('goform/' + x) >= 0) { var o = t.json(x); tail.push('ORDER now ' + x + ' ' + (o ? t.show(o).slice(0, 700) : 'no answer')); } });
       // Last in the log, whose end is what a long report keeps.
@@ -1534,8 +1545,155 @@ var CODES = [
       return { ok: true, value: 'قرأت طريقة: ' + found.join('، ') + '. لم يتغير شيء.' + (missing.length ? '\nلم أجد: ' + missing.join('، ') : '') + '\nأرسل تقرير الراوتر كاملاً لأكتب أوامره.' };
     }
   },
-  // Until its own orders are written, these keep the lab's older ways, and their sign-in, away from the AC19.
-  later('ac19-restart', 'إعادة تشغيل'), later('ac19-block', 'الحظر'), later('ac19-update', 'التحديث'), later('ac19-remote', 'الإدارة عن بعد'),
+  {
+    // The form of its own system_reboot.html.
+    id: 'ac19-restart', step: 'إعادة تشغيل', kind: 'router', devices: /tenda\s*ac19\b/i, change: true,
+    run: function (env) {
+      var t = TendaMaster(env), why = t.login(), a = null, lost = '', down = false;
+      if (why) return { ok: false, text: why + ' لم يُرسل شيء.' };
+      if (!/action\s*=\s*["']\/?goform\/SysToolReboot["']/.test(t.file('/system_reboot.html'))) return { ok: false, text: 'لم أجد أمر إعادة التشغيل في صفحة الراوتر، فلم يُرسل شيء.' };
+      Lab.progress('يرسل أمر إعادة التشغيل');
+      // Sent once and never repeated: without an answer it may still have arrived.
+      try { a = t.send('SysToolReboot', 'action=0'); } catch (e) { lost = String(e.message).slice(0, 80); }
+      if (a && a.code >= 400) return { ok: false, text: 'لم يقبل الراوتر أمر إعادة التشغيل (' + a.code + ').' };
+      for (var i = 0; i < 12 && !down; i++) {
+        Lab.sleep(2000);
+        try { down = Lab.http('GET', 'http://' + env.host + '/login.html', {}).code === 0; } catch (e) { down = true; }
+      }
+      if (!down) return { ok: false, text: 'أُرسل الأمر' + (lost ? ' وانقطع الاتصال (' + lost + ')' : '') + '، لكن الراوتر لم ينقطع خلال 24 ثانية. لم يُعَد تشغيله على الأغلب.' };
+      return { ok: true, value: 'قبل الراوتر إعادة التشغيل، وانقطع فعلاً. انتظر دقيقتين حتى يعود.' };
+    }
+  },
+  {
+    // Its own remote_web.js: 0.0.0.0 is every address. Read back afterwards.
+    id: 'ac19-remote', step: 'الإدارة عن بعد', kind: 'router', devices: /tenda\s*ac19\b/i, change: true,
+    run: function (env) {
+      var want = /^(read|close)$/.test(env.want) ? env.want : 'open', port = String(env.port || '8080');
+      function no(text) { return { ok: false, text: text }; }
+      var t = TendaMaster(env), why = t.login();
+      if (why) return no(why + ' لم يتغير شيء.');
+      function read() { var o = t.json('GetRemoteWebCfg'); return o && /^[01]$/.test(String(o.remoteWebEn)) && /^\d+$/.test(String(o.remotePort)) && o.remoteIp !== undefined ? { on: String(o.remoteWebEn) === '1', port: String(o.remotePort), who: String(o.remoteIp) } : null; }
+      function state(s) { return !s.on ? 'مغلقة' : 'مفتوحة على المنفذ ' + s.port + (s.who === '0.0.0.0' ? ' لكل العناوين' : ' للعنوان ' + s.who + ' فقط'); }
+      var now = read();
+      if (!now) return no('لم أستطع قراءة إعداد الإدارة عن بعد من الراوتر، ولم يتغير شيء.');
+      if (want === 'read') return { ok: true, value: 'الإدارة عن بعد ' + state(now) };
+      if (want === 'open' && !(Number(port) >= 1024 && Number(port) <= 65535)) return no('اختر منفذاً من 1024 إلى 65535. لم يتغير شيء.');
+      function done(s) { return want === 'close' ? !s.on : s.on && s.port === port && s.who === '0.0.0.0'; }
+      var already = done(now), said = '';
+      if (!already) {
+        Lab.progress(want === 'open' ? 'يفتح الإدارة عن بعد' : 'يغلق الإدارة عن بعد');
+        // Sent once; what counts is what the router says afterwards.
+        try {
+          said = 'errCode ' + t.send('SetRemoteWebCfg', want === 'open' ? 'remoteWebEn=1&remoteIp=0.0.0.0&remotePort=' + port : 'remoteWebEn=0&remoteIp=' + encodeURIComponent(now.who || '0.0.0.0') + '&remotePort=' + now.port).err;
+        } catch (e) { said = String(e.message).slice(0, 80); }
+        now = null;
+        for (var i = 0; i < 5; i++) {
+          Lab.sleep(2000);
+          var seen = null;
+          try { seen = read(); } catch (e) { }
+          if (seen) now = seen;
+          if (now && done(now)) break;
+        }
+        if (!now) return no('أُرسل الأمر (' + said + ')، ولم أستطع قراءة الحالة بعده. اضغط «قراءة الحالة» بعد دقيقة.');
+        if (!done(now)) return no('لم يقبل الراوتر التغيير (' + said + '). الإدارة عن بعد الآن ' + state(now) + '.');
+      }
+      var text = 'الإدارة عن بعد ' + state(now) + (already ? '، وكانت كذلك قبل المحاولة.' : '، وقرأت ذلك من الراوتر بعد الحفظ.');
+      if (want === 'open') {
+        var ip = '';
+        try { ip = ((t.json('GetRouterStatus') || {}).wanInfo || [{}])[0].wanIp || ''; } catch (e) { }
+        if (/^(?!0\.)\d+(\.\d+){3}$/.test(ip)) {
+          text += ' عنوانه من الخارج: http://' + ip + ':' + now.port;
+          if (/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/.test(ip)) text += ' (هذا عنوان داخلي من الشبكة الأعلى، فيُفتح منها فقط لا من الإنترنت)';
+        }
+      }
+      return { ok: true, value: text };
+    }
+  },
+  {
+    // Its own online_list.js: one order puts a device on the black list, another takes it off. How the second one is
+    // written is read from that script before anything is blocked, so that no device stays blocked for good.
+    id: 'ac19-block', step: 'الحظر', kind: 'router', devices: /tenda\s*ac19\b/i, change: true,
+    list: function (env) { return this.run(env, true); },
+    run: function (env, listOnly) {
+      var MAC = /^([0-9A-F]{2}:){5}[0-9A-F]{2}$/, KEPT = ' لم يتغير شيء.';
+      function no(text) { return { ok: false, text: text }; }
+      function norm(m) { return String(m || '').toUpperCase().replace(/-/g, ':'); }
+      var t = TendaMaster(env), why = t.login();
+      if (why) return no(why + KEPT);
+      Lab.progress('يقرأ الأجهزة والمحظورين');
+      function read() {
+        var on = t.json('getOnlineList'), off = t.json('getBlackRuleList');
+        if (!Array.isArray(on) || !on.length || !on[0].localhostMac || !Array.isArray(off)) return null;
+        function one(x) { return { name: x.devName || norm(x.deviceId), ip: x.ip || '', mac: norm(x.deviceId) }; }
+        var black = off.map(one).filter(function (x) { return MAC.test(x.mac); });
+        return {
+          type: on[0].macFilterType, me: norm(on[0].localhostMac), black: black, held: function (m) { return black.some(function (x) { return x.mac === m; }); },
+          on: on.slice(1).map(one).filter(function (x) { return MAC.test(x.mac) && !black.some(function (b) { return b.mac === x.mac; }); })
+        };
+      }
+      var now = read();
+      if (!now || !MAC.test(now.me)) return no('لم أستطع قراءة قائمة الأجهزة من الراوتر.' + KEPT);
+      if (listOnly) {
+        now.on.forEach(function (x) { x.blocked = false; });
+        now.black.forEach(function (x) { x.blocked = true; });
+        return now.on.filter(function (x) { return x.mac !== now.me; }).concat(now.black);
+      }
+      var mac = norm(env.mac), block = env.want === 'block', one = now.on.concat(now.black).filter(function (x) { return x.mac === mac; })[0];
+      if (!MAC.test(mac) || !/^(block|unblock)$/.test(env.want || '')) return no('اختر جهازاً من زر «الحظر».' + KEPT);
+      if (now.held(mac) === block) return { ok: true, value: (one ? one.name : mac) + (block ? ' محظور أصلاً.' : ' غير محظور أصلاً.') };
+      if (mac === now.me) return no('هذا هاتفك.' + KEPT);
+      if (block && !one) return no('لم يعد هذا الجهاز متصلاً. حدّث القائمة ثم أعد المحاولة.' + KEPT);
+      if (block && now.type !== 'black') return no('الراوتر مضبوط على السماح لأجهزة محددة فقط، فلا يعمل الحظر معه.' + KEPT);
+      if (block && now.black.length >= 30) return no('وصل الراوتر إلى الحد الأعلى: 30 محظوراً. ألغِ حظر جهاز أولاً.' + KEPT);
+      var code = t.file('/js/online_list.js').replace(/\s+/g, ' '), at = code.search(/goform\/delBlackRule/), part = at < 0 ? '' : code.slice(Math.max(code.lastIndexOf('function', at), at - 700, 0), at + 200);
+      var field = at < 0 ? null : (/["'](\w+)=["']\s*\+\s*\w*(?:[mM]ac|deviceId)\w*\s*[;,)]/.exec(part) || [])[1];
+      if (field !== 'mac') {
+        Lab.log('AC19 unblock part: ' + code.slice(Math.max(0, at - 2200), at + 900));
+        return no('لم تتضح طريقة إلغاء الحظر في ملف الراوتر، فلم أرسل شيئاً. أرسل تقرير هذه المحاولة.');
+      }
+      Lab.progress(block ? 'يحظر ' + one.name : 'يلغي الحظر');
+      var said = '', name = one ? one.name : mac;
+      // Sent once, with the address as the router itself writes it; what counts is what it says afterwards.
+      try { said = 'errCode ' + t.send(block ? 'setBlackRule' : 'delBlackRule', 'mac=' + mac.toLowerCase()).err; } catch (e) { said = String(e.message).slice(0, 80); }
+      now = null;
+      for (var i = 0; i < 6; i++) {
+        Lab.sleep(2500);
+        var seen = null;
+        try { seen = read(); } catch (e) { }
+        if (seen) now = seen;
+        if (now && now.held(mac) === block) break;
+      }
+      if (!now) return no('أُرسل الأمر (' + said + ')، ولم أستطع قراءة القائمة بعده. افتح «الحظر» بعد دقيقة لترى الحالة.');
+      if (now.held(mac) !== block) return no('لم يقبل الراوتر التغيير (' + said + ').');
+      return { ok: true, value: (block ? 'حُظر ' : 'أُلغي حظر ') + name + '، وقرأت ذلك من الراوتر بعد الحفظ.' + (block ? ' جرّب على ذلك الجهاز: هل انقطع الإنترنت؟ وهل بقي متصلاً بالواي فاي؟' : '') };
+    }
+  },
+  {
+    // Its own directupgrade.js: "queryversion" only asks. Installing is another order, not written yet.
+    id: 'ac19-update', step: 'التحديث', kind: 'router', devices: /tenda\s*ac19\b/i, change: false,
+    run: function (env) {
+      function no(text) { return { ok: false, text: text + ' لم يُثبَّت شيء.' }; }
+      var t = TendaMaster(env), why = t.login();
+      if (why) return no(why);
+      function ask(what) { return t.json('cloudv2?' + what + '&rand='); }
+      var now = ((t.json('GetRouterStatus') || {}).onlineUpgradeInfo || {}).curVersion || '', wan = ask('module=wansta&opt=query'), v = null;
+      if (wan && Number(wan.wan_sta) === 0) return no('لا يوجد إنترنت في الراوتر، فلم يستطع البحث.');
+      Lab.progress('يطلب من الراوتر البحث عن تحديث');
+      // 19 is "still connecting"; its page asks again every two seconds.
+      for (var i = 0; i < 15; i++) {
+        v = (ask('module=olupgrade&opt=queryversion') || {}).ver_info || null;
+        if (v && Number(v.err_code) !== 19) break;
+        Lab.sleep(2000);
+      }
+      Lab.log('AC19 UPDATE now ' + now + ', answer ' + JSON.stringify(v).slice(0, 1500));
+      if (!v) return no('لم يرد الراوتر على البحث.');
+      if (Number(v.err_code) !== 0) return no('لم يصل الراوتر إلى خادم التحديث (الخطأ ' + v.err_code + '). حاول لاحقاً.');
+      if (Number(v.resp_type) === 1) return { ok: true, value: 'لا يوجد تحديث: بحث الراوتر ولم يجد نسخة أحدث من ' + now + '.' };
+      var d = v.detail || {};
+      if (Number(v.resp_type) !== 0 || !d.newest_ver) return no('لم تُعرف نتيجة البحث.');
+      return { ok: true, value: 'يوجد تحديث: نسخة الراوتر ' + now + '، والجديدة ' + d.newest_ver + (d.update_date ? ' (' + d.update_date + ')' : '') + '. لم يُثبَّت شيء. التثبيت من هنا غير جاهز بعد: شغّل «أوامر AC19» وأرسل التقرير.' };
+    }
+  },
   {
     // The restart button of the AC6's own page (system.js): one order, answered with errCode 100.
     id: 'tenda-ac6-restart', step: 'إعادة تشغيل', kind: 'router', devices: /tenda\s*ac6\b/i, change: true,
