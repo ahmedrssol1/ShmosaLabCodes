@@ -11,7 +11,7 @@
 //      decoRaw(path, payload, plain) (whole answer; only in newer builds), onu(path, body), http(method, url, headers, body), time(seconds), log, sleep, secret, md5,
 //      keep(name, value), kept(name) (remembered on the phone for this router; only in newer builds),
 //      sha256, aesEncrypt(key, iv, text), aesDecrypt(key, iv, base64), progress.
-var CODES_VERSION = '52';
+var CODES_VERSION = '53';
 // Raised together with Codes.BUILD when the screens change, so an older app says that it needs a new build.
 var LAB_BUILD = 10;
 
@@ -309,8 +309,22 @@ function OldTenda(env) {
   };
   self.refused = env.build < 10 ? 'لم يقبل الراوتر دخولاً ثانياً مع دخول المختبر. ثبّت نسخة المختبر الجديدة.' : 'لم يقبل الراوتر الدخول. اضغط «دخول» أولاً ثم جرّب.';
   // The router's own pages and scripts, found from its index page on; libraries and languages are left out.
-  self.pages = function () {
+  // One script, or nothing when the router sends its index page instead.
+  self.file = function (path) {
+    var a = get(path);
+    return a.code === 200 && a.path === path && !/^\s*<(!doctype|html)/i.test(a.body) ? a.body : '';
+  };
+  self.pages = function (only) {
     if (all) return all;
+    all = {};
+    // The scripts of the AC6 (V02.03.01.110), where all its orders are. Asking for every page made it stop answering.
+    (only || ['index', 'system', 'advanced', 'net-control', 'network', 'status', 'wireless', 'parental-controls', 'power-save', 'ipv6']).forEach(function (x) {
+      var one = self.file('/js/' + x + '.js');
+      if (one) all['/js/' + x + '.js'] = one;
+      Lab.sleep(150);
+    });
+    if (Object.keys(all).length > 2) { Lab.log('OLD TENDA files ' + Object.keys(all).join(' ')); return all; }
+    // Another of the older models: its pages are searched, slowly and not many.
     all = {};
     var wait = ['/index.html', '/main.html'], known = {}, n = 0;
     // index.js loads "./<menu id>.html" with "./js/<menu id>.js": the ids of the menu are its pages.
@@ -323,10 +337,12 @@ function OldTenda(env) {
       wait.push(path);
     }
     menu.forEach(function (x) { add('/' + x + '.html'); });
-    while (wait.length && n < 150) {
+    while (wait.length && n < 45) {
       var path = wait.shift(), page = get(path), dir = path.replace(/[^\/]*$/, '');
       n++;
-      if (page.code !== 200 || !page.body || login(page)) continue;
+      Lab.sleep(150);
+      // A page that is not there leads back to the index page.
+      if (page.code !== 200 || !page.body || login(page) || (page.path !== path && all['/index.html'])) continue;
       if (/\.js$/.test(path) && /^\s*<(!doctype|html)/i.test(page.body)) continue;
       all[path] = page.body;
       if (/\.html$/.test(path)) {
@@ -344,6 +360,13 @@ function OldTenda(env) {
     }
     Lab.log('OLD TENDA files ' + Object.keys(all).join(' '));
     return all;
+  };
+  self.json = json;
+  self.post = function (path, body) {
+    var a = Lab.http('POST', base + path, { 'Referer': base + '/index.html', 'Origin': base, 'X-Requested-With': 'XMLHttpRequest', 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' }, body);
+    var j = null;
+    try { j = JSON.parse(a.body); } catch (e) { }
+    return { code: a.code, answer: j, text: String(a.body || '').replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120) };
   };
   // What the router says of itself. Names, accounts and keys are not shown.
   self.about = function () {
@@ -643,7 +666,7 @@ function serverLink(env) {
 
 var CODES = [
   {
-    id: 'server-link', step: 'الربط بالسيرفر', kind: 'router', devices: /archer|c80|deco|tenda/i, change: true,
+    id: 'server-link', step: 'الربط بالسيرفر', kind: 'router', devices: /archer|c80|deco|tenda(?!\s*ac6\b)/i, change: true,
     run: function (env) { return serverLink(env); }
   },
   {
@@ -978,46 +1001,67 @@ var CODES = [
       if (!old) return { ok: true, value: 'هذا تيندا من الجيل الجديد، ولا يحتاج هذه القراءة.' };
       if (!old.enter()) return { ok: false, text: old.refused + ' لم يتغير شيء.' };
       old.about();
-      var pages = old.pages(), files = Object.keys(pages), orders = {}, missing = [];
-      files.forEach(function (f) { (pages[f].match(/goform\/\w+/g) || []).forEach(function (x) { orders[x.slice(7)] = f; }); });
-      var tail = [], groups = [
-        ['الحظر', /macFilter|blackList|qosListAccess|netControl|onlineList|parentAccess/i], ['إعادة تشغيل', /reboot|restart/i],
-        ['التحديث', /upgrade|newVersion|checkVersion|onlineUp/i], ['الإدارة عن بعد', /remoteWeb|remoteIp|remoteManag|webRemote|remoteEn|remotePort/i],
-        ['مدة تشغيل الجهاز', /run_?time|up_?time|running/i], ['الموديل', /product_?(model|name)|device_?model|softVersion/i]
-      ];
-      groups.forEach(function (g) {
-        var best = [];
-        files.forEach(function (f) {
-          var re = new RegExp(g[1].source, 'ig'), code = pages[f], m, end = -1;
-          while ((m = re.exec(code))) {
-            if (m.index < end) continue;
-            var from = Math.max(0, m.index - 250), piece = code.slice(from, m.index + 450);
-            end = m.index + 450;
-            best.push([(/goform\/(set|Sys|sys)/.test(piece) ? 4 : /goform/.test(piece) ? 2 : 0) + (/\.js$/.test(f) ? 1 : 0) + (/data|submit/i.test(piece) ? 1 : 0), f, piece.replace(/\s+/g, ' ')]);
-          }
-        });
-        best.sort(function (a, b) { return b[0] - a[0]; });
-        if (!best.length) { missing.push(g[0]); return; }
-        best.slice(0, 2).forEach(function (x) { tail.push('ORDER ' + g[0] + ' in ' + x[1] + ': ' + x[2]); });
-        // How the page puts together what it sends.
-        var code = pages[best[0][1]], at = code.search(/getSubmitData|getData\s*=|subData|submitStr/);
-        if (at >= 0) tail.push('  SENDS ' + code.slice(at, at + 550).replace(/\s+/g, ' '));
-      });
+      // The state that the writing codes will read back.
+      ['getSysTools?modules=remoteWeb,softWare,hasNewSoftVersion', 'getQos?modules=onlineList,blackList', 'getNAT?modules=macFilter'].forEach(function (x) { old.json('/goform/' + x); Lab.sleep(150); });
+      Lab.progress('يقرأ ملفات الأوامر');
+      var pages = old.pages(['net-control', 'system', 'index', 'advanced']), found = [], missing = [], tail = [];
+      // The parts of a script around some words, joined where they touch.
+      function near(step, name, words, before, after, most) {
+        var code = pages['/js/' + name + '.js'] || '', re = new RegExp(words, 'g'), m, spans = [];
+        while ((m = re.exec(code))) {
+          var from = Math.max(0, m.index - before), to = Math.min(code.length, m.index + after), last = spans[spans.length - 1];
+          if (last && from <= last[1]) last[1] = Math.max(last[1], to); else spans.push([from, to]);
+          if (m.index === re.lastIndex) re.lastIndex++;
+        }
+        // Written another way than expected: the bare word then.
+        var word = /"(\w+)"$/.exec(words);
+        if (!spans.length && word) return near(step, name, word[1], 200, 500, most);
+        if (!spans.length) { if (missing.indexOf(step) < 0) missing.push(step); return; }
+        found.push(step);
+        var text = spans.map(function (x) { return code.slice(x[0], x[1]); }).join(' ~~ ').replace(/\s+/g, ' ').slice(0, most);
+        for (var i = 0; i < text.length; i += 3500) tail.push('ORDER ' + step + ' [' + name + ' ' + code.length + '] ' + text.slice(i, i + 3500));
+      }
+      near('الحظر', 'net-control', 'getOnlineListData\\(\\)\\{', 0, 1300, 1300);
+      near('الحظر', 'net-control', 'blackList|[bB]lackDevice|icon-toggle|switch-(?:on|off)', 150, 350, 4200);
+      near('الإدارة عن بعد', 'system', 'moduleName="remoteWeb"', 60, 2600, 2660);
+      near('التحديث', 'system', 'hasNewSoftVersion|onineUpgradeLogic|getNewSoftVersion', 200, 350, 2600);
+      near('التحديث', 'index', 'getNewSoftVersionTimer=setInterval|sysmanage_get_NewSoftVersion', 250, 500, 1800);
+      near('الحظر (صفحة MAC)', 'advanced', 'moduleName="macFilter"', 0, 2400, 2400);
       // Last in the log, whose end is what a long report keeps.
-      Lab.log('ORDERS all ' + Object.keys(orders).sort().map(function (k) { return k + ' (' + orders[k].replace(/^.*\//, '') + ')'; }).join(' ').slice(0, 3500));
       tail.forEach(function (t) { Lab.log(t); });
-      var head = (old.model ? 'الموديل: ' + old.model : 'لا يكتب الراوتر موديله في صفحاته، فاكتبه من الملصق أسفله.') + (old.version ? '\nنسخة الراوتر: ' + old.version : '');
-      if (!files.length || !Object.keys(orders).length) return { ok: false, text: head + '\nدخلت، لكن لم أجد أوامر الراوتر في صفحاته. لم يتغير شيء.', model: old.model };
+      var head = (old.model ? 'الموديل: ' + old.model : 'الموديل غير مكتوب في صفحات الراوتر.') + (old.version ? '\nنسخة الراوتر: ' + old.version : '');
+      if (!found.length) return { ok: false, text: head + '\nدخلت، لكن لم أجد الأوامر في ملفات الراوتر. لم يتغير شيء.', model: old.model };
       return {
         ok: true, model: old.model,
-        value: head + '\nقرأت ' + files.length + ' ملفاً، وفيها ' + Object.keys(orders).length + ' أمراً. لم يتغير شيء.' +
-          (missing.length ? '\nلم أجد أمراً لـ: ' + missing.join('، ') : '') + '\nأرسل تقرير الراوتر كاملاً لأكتب أوامره.'
+        value: head + '\nقرأت طريقة: ' + found.filter(function (x, i) { return found.indexOf(x) === i; }).join('، ') + '. لم يتغير شيء.' +
+          (missing.length ? '\nلم أجد جزءاً من: ' + missing.join('، ') : '') + '\nأرسل تقرير الراوتر كاملاً لأكتب أوامره.'
       };
     }
   },
   {
+    // The restart button of the AC6's own page (system.js): one order, answered with errCode 100.
+    id: 'tenda-ac6-restart', step: 'إعادة تشغيل', kind: 'router', devices: /tenda\s*ac6\b/i, change: true,
+    run: function (env) {
+      var old = OldTenda(env);
+      if (!old) return { ok: false, text: 'لم تظهر صفحة AC6 على هذا العنوان، فلم يُرسل شيء.' };
+      if (!old.enter()) return { ok: false, text: old.refused + ' لم يُرسل شيء.' };
+      Lab.progress('يرسل أمر إعادة التشغيل');
+      var a;
+      // Sent once and never repeated: without an answer it may still have arrived.
+      try { a = old.post('/goform/sysReboot', 'module1=sysOperate&action=reboot'); } catch (e) { a = { lost: String(e.message).slice(0, 80) }; }
+      if (!a.lost && !(a.answer && Number(a.answer.errCode) === 100)) return { ok: false, text: 'لم يقبل الراوتر أمر إعادة التشغيل (' + (a.answer ? 'errCode ' + a.answer.errCode : a.code + ' ' + a.text) + ').' };
+      var down = false;
+      for (var i = 0; i < 10 && !down; i++) {
+        Lab.sleep(2000);
+        try { down = Lab.http('GET', 'http://' + env.host + '/login.html', {}).code === 0; } catch (e) { down = true; }
+      }
+      if (a.lost && !down) return { ok: false, text: 'انقطع الاتصال عند الإرسال، والراوتر ما زال يعمل. لم يُعَد تشغيله (' + a.lost + ').' };
+      return { ok: true, value: 'قبل الراوتر إعادة التشغيل' + (down ? '، وانقطع فعلاً.' : '، ولم ينقطع خلال 20 ثانية.') + ' انتظر دقيقتين حتى يعود.' };
+    }
+  },
+  {
     // Seen in the RX2 Pro's own Router Info page (routerInfo.js): systemCfg.runTime.
-    id: 'tenda-runtime', step: 'مدة تشغيل الجهاز', kind: 'router', devices: /tenda/i, change: false,
+    id: 'tenda-runtime', step: 'مدة تشغيل الجهاز', kind: 'router', devices: /tenda(?!\s*ac6\b)/i, change: false,
     run: function (env) {
       var old = OldTenda(env);
       if (old) {
@@ -1279,7 +1323,7 @@ var CODES = [
 ];
 
 // Types still to be worked on, shown in «المطلوب».
-var TARGETS = ['Tenda RX2 Pro', 'TP-Link Archer C6', 'TP-Link Archer C80', 'TP-Link WR940N', 'TP-Link Deco', 'Huawei WS5200', 'Xiaomi', 'Mercusys', 'MikroTik'];
+var TARGETS = ['Tenda RX2 Pro', 'TP-Link Archer C6', 'TP-Link Archer C80', 'TP-Link WR940N', 'TP-Link Deco', 'Tenda AC6', 'Huawei WS5200', 'Xiaomi', 'Mercusys', 'MikroTik'];
 
 // What has been proven on the real devices, by type and step, with where the code is. It is kept here
 // so that a new install of the lab, or cleared results, never lose it. Types and steps only.
@@ -1339,6 +1383,11 @@ var HOW = [
 // Steps that a type does not offer at all, so they do not count against it:
 // { kind: 'router', devices: /deco/i, step: '...' }
 var SKIP = [
+  // The AC6 (V02.03.01.110) shows how long the internet is connected, not how long it runs; none of its scripts knows TR-069.
+  { kind: 'router', devices: /tenda\s*ac6\b/i, step: 'مدة تشغيل الجهاز' },
+  { kind: 'router', devices: /tenda\s*ac6\b/i, step: 'الربط بالسيرفر' },
+  // Only by its own button, never in a quick check.
+  { kind: 'router', devices: /tenda/i, step: 'أوامر تيندا القديم' },
   { kind: 'router', devices: /deco/i, step: 'مدة تشغيل الجهاز' },
   { kind: 'router', devices: /wr940n/i, step: 'التحديث' },
   { kind: 'router', devices: /wr940n/i, step: 'الإدارة عن بعد' },
