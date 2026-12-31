@@ -10,7 +10,7 @@
 // Lab: tenda(modules), tendaSet(module, value), deco(path, payload), c80(text, query), tplink(page),
 //      decoRaw(path, payload, plain) (whole answer; only in newer builds), onu(path, body), http(method, url, headers, body), time(seconds), log, sleep, secret, md5,
 //      sha256, aesEncrypt(key, iv, text), aesDecrypt(key, iv, base64), progress.
-var CODES_VERSION = '42';
+var CODES_VERSION = '43';
 // Raised together with Codes.BUILD when the screens change, so an older app says that it needs a new build.
 var LAB_BUILD = 9;
 
@@ -853,6 +853,12 @@ var PROVEN = {
     'إعادة تشغيل': 'منقول إلى شموسة', 'التحديث': 'منقول إلى شموسة',
     'الإدارة عن بعد': 'المختبر فقط'
   },
+  'TP-Link Archer C80': {
+    'الدخول': 'منقول إلى شموسة', 'اسم الشبكة': 'منقول إلى شموسة', 'رمز الشبكة': 'منقول إلى شموسة', 'عدد المتصلين': 'منقول إلى شموسة',
+    'مدة تشغيل الجهاز': 'منقول إلى شموسة', 'الحظر': 'منقول إلى شموسة',
+    'إعادة تشغيل': 'منقول إلى شموسة', 'التحديث': 'منقول إلى شموسة',
+    'الإدارة عن بعد': 'المختبر فقط'
+  },
   'TP-Link WR940N': {
     'الدخول': 'منقول إلى شموسة', 'اسم الشبكة': 'منقول إلى شموسة', 'رمز الشبكة': 'منقول إلى شموسة', 'عدد المتصلين': 'منقول إلى شموسة',
     'مدة تشغيل الجهاز': 'منقول إلى شموسة', 'الحظر': 'منقول إلى شموسة', 'إعادة تشغيل': 'منقول إلى شموسة'
@@ -865,7 +871,7 @@ var FAMILIES = [
   {
     name: 'TP-Link Archer C6 / C80', base: 'TP-Link Archer C6', like: 'Archer C6',
     devices: /(?:archer|tp-link)\s*(?:archer\s*)?c(?:6|80)(?:\s*v[\d.]*)?$/i,
-    note: 'برمجتهما واحدة. جُرِّبت على C6، ولم تُجرَّب على C80 بعد.'
+    note: 'برمجتهما واحدة، وجُرِّبت على الاثنين: C6 وC80.'
   }
 ];
 
