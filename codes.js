@@ -10,7 +10,7 @@
 // Lab: tenda(modules), tendaSet(module, value), deco(path, payload), c80(text, query), tplink(page),
 //      decoRaw(path, payload, plain) (whole answer; only in newer builds), onu(path, body), http(method, url, headers, body), time(seconds), log, sleep, secret, md5,
 //      sha256, aesEncrypt(key, iv, text), aesDecrypt(key, iv, base64), progress.
-var CODES_VERSION = '41';
+var CODES_VERSION = '42';
 // Raised together with Codes.BUILD when the screens change, so an older app says that it needs a new build.
 var LAB_BUILD = 9;
 
