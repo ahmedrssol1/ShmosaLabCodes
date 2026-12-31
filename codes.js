@@ -11,7 +11,7 @@
 //      decoRaw(path, payload, plain) (whole answer; only in newer builds), onu(path, body), http(method, url, headers, body), time(seconds), log, sleep, secret, md5,
 //      keep(name, value), kept(name) (remembered on the phone for this router; only in newer builds),
 //      sha256, aesEncrypt(key, iv, text), aesDecrypt(key, iv, base64), progress.
-var CODES_VERSION = '54';
+var CODES_VERSION = '55';
 // Raised together with Codes.BUILD when the screens change, so an older app says that it needs a new build.
 var LAB_BUILD = 10;
 
@@ -1065,6 +1065,81 @@ var CODES = [
     }
   },
   {
+    // The AC6's own page (net-control.js) sends its whole list each time: the devices with internet as "onlineList",
+    // the blocked ones as "macFilter". Everything is read first and sent back with one device moved.
+    id: 'tenda-ac6-block', step: 'الحظر', kind: 'router', devices: /tenda\s*ac6\b/i, change: true,
+    list: function (env) { return this.run(env, true); },
+    run: function (env, listOnly) {
+      function no(text) { return { ok: false, text: text }; }
+      function norm(m) { return String(m || '').toUpperCase().replace(/-/g, ':'); }
+      function clean(t) { return String(t || '').replace(/[\t\r\n]/g, ' '); }
+      var old = OldTenda(env), MAC = /^([0-9A-F]{2}:){5}[0-9A-F]{2}$/;
+      if (!old) return no('لم تظهر صفحة AC6 على هذا العنوان، ولم يتغير شيء.');
+      if (!old.enter()) return no(old.refused + ' لم يتغير شيء.');
+      function read() {
+        var a = old.json('/goform/getQos?modules=localhost,onlineList,macFilter') || {}, f = a.macFilter;
+        if (!Array.isArray(a.onlineList) || !f || !Array.isArray(f.macFilterList) || !f.curFilterMode) return null;
+        var o = {
+          mode: f.curFilterMode, me: (a.localhost || {}).localhost || '',
+          deny: f.macFilterList.filter(function (x) { return x.filterMode !== 'pass'; }).map(function (x) { return { mac: norm(x.mac), host: clean(x.hostname), remark: clean(x.remark), ip: '' }; })
+        };
+        function denied(mac) { return o.deny.some(function (x) { return x.mac === mac; }); }
+        o.on = a.onlineList.map(function (x) {
+          return { mac: norm(x.qosListMac), host: clean(x.qosListHostname), remark: clean(x.qosListRemark), ip: x.qosListIP || '', up: parseInt(x.qosListUpLimit, 10), down: parseInt(x.qosListDownLimit, 10) };
+        }).filter(function (x) { return !denied(x.mac); });
+        o.whole = o.on.length > 0 && o.on.concat(o.deny).every(function (x) { return MAC.test(x.mac); }) && o.on.every(function (x) { return x.up >= 0 && x.down >= 0; });
+        o.denied = denied;
+        return o;
+      }
+      function name(x) { return x.remark || x.host || x.mac; }
+      var now = read(), KEPT = ' لم يتغير شيء.';
+      if (!now) return no('لم أستطع قراءة قائمة الأجهزة من الراوتر.' + KEPT);
+      if (listOnly) {
+        if (!now.me) return no('لم أعرف أي جهاز هو هاتفك، فلم أعرض القائمة.');
+        return now.on.filter(function (x) { return x.ip !== now.me; }).map(function (x) { return { name: name(x), ip: x.ip, mac: x.mac, blocked: false }; })
+          .concat(now.deny.map(function (x) { return { name: name(x), ip: '', mac: x.mac, blocked: true }; }));
+      }
+      var mac = norm(env.mac), block = env.want === 'block';
+      if (!MAC.test(mac) || !/^(block|unblock)$/.test(env.want || '')) return no('اختر جهازاً من زر «الحظر».' + KEPT);
+      if (now.mode !== 'deny') return no('الراوتر مضبوط على السماح لأجهزة محددة فقط، فلا يعمل الحظر معه.' + KEPT);
+      if (!now.whole) return no('قائمة الأجهزة في الراوتر ناقصة، فلم أرسلها.' + KEPT);
+      var one = now.on.concat(now.deny).filter(function (x) { return x.mac === mac; })[0];
+      if (now.denied(mac) === block) return { ok: true, value: (one ? name(one) : mac) + (block ? ' محظور أصلاً.' : ' غير محظور أصلاً.') };
+      if (block && !one) return no('لم يعد هذا الجهاز متصلاً. حدّث القائمة ثم أعد المحاولة.' + KEPT);
+      if (block && (!now.me || one.ip === now.me)) return no('هذا هاتفك أو لم أستطع التأكد أنه ليس هاتفك.' + KEPT);
+      if (block && now.deny.length >= 10) return no('وصل الراوتر إلى الحد الأعلى: 10 محظورين. ألغِ حظر جهاز أولاً.' + KEPT);
+      var before = now.deny.map(function (x) { return x.mac; });
+      var on = now.on.filter(function (x) { return x.mac !== mac; }), deny = now.deny.filter(function (x) { return x.mac !== mac; });
+      if (block) deny.push(one);
+      function lines(list, access) { return list.map(function (x) { return [x.host, x.remark, x.mac.toLowerCase(), access ? x.up : 0, access ? x.down : 0, access].join('\t'); }).join('\n'); }
+      Lab.progress(block ? 'يحظر ' + name(one) : 'يلغي الحظر');
+      var code = '';
+      // Sent once; what counts is what the router says afterwards.
+      try {
+        var a = old.post('/goform/setQos', 'module1=onlineList&onlineList=' + encodeURIComponent(lines(on, true)) + '&module2=macFilter&macFilterList=' + encodeURIComponent(lines(deny, false)));
+        code = a.answer ? 'errCode ' + a.answer.errCode : a.code + ' ' + a.text;
+      } catch (e) { code = String(e.message).slice(0, 80); }
+      now = null;
+      for (var i = 0; i < 6; i++) {
+        Lab.sleep(2500);
+        var seen = null;
+        try { seen = read() || (old.enter() ? read() : null); } catch (e) { }
+        if (seen) now = seen;
+        if (now && now.denied(mac) === block) break;
+      }
+      Lab.log('AC6 BLOCK answer ' + code + ', blocked before ' + before.length + ', now ' + (now ? now.deny.length : '?'));
+      if (!now) return no('أُرسل الأمر (' + code + ')، ولم أستطع قراءة القائمة بعده. افتح «الحظر» بعد دقيقة لترى الحالة.');
+      if (now.denied(mac) !== block) return no('لم يقبل الراوتر التغيير (' + code + ').');
+      var gone = before.filter(function (m) { return m !== mac && !now.denied(m); }).length;
+      return {
+        ok: true,
+        value: (block ? 'حُظر ' : 'أُلغي حظر ') + name(one) + '، وقرأت ذلك من الراوتر بعد الحفظ.' +
+          (block ? ' جرّب على ذلك الجهاز: هل انقطع الإنترنت؟ وهل بقي متصلاً بالواي فاي؟' : '') +
+          (gone ? ' انتبه: خرج من قائمة المحظورين ' + gone + ' غيره.' : '')
+      };
+    }
+  },
+  {
     // The AC6's own page (system.js) sends module "remoteWeb"; "any" is every address. Read back afterwards.
     id: 'tenda-ac6-remote', step: 'الإدارة عن بعد', kind: 'router', devices: /tenda\s*ac6\b/i, change: true,
     run: function (env) {
@@ -1127,8 +1202,13 @@ var CODES = [
       var now = version(old);
       if (want.indexOf('install ') === 0) return install(want.slice(8));
       Lab.progress('يطلب من الراوتر البحث عن تحديث');
-      var f = find('true');
-      for (var i = 0; i < 3 && f.hasNewSoftVersion !== 'true'; i++) { Lab.sleep(5000); f = find('false'); }
+      // Asking changes nothing, so a connection lost for a moment is asked again.
+      var f = {}, lost = '';
+      for (var i = 0; i < 5 && f.hasNewSoftVersion !== 'true'; i++) {
+        if (i) Lab.sleep(4000);
+        try { f = find(i ? 'false' : 'true'); lost = ''; } catch (e) { lost = String(e.message); }
+      }
+      if (lost && !f.hasNewSoftVersion) return no('انقطع الاتصال بالراوتر أثناء البحث، ولم يُثبَّت شيء. اقترب من الراوتر ثم أعد البحث.');
       Lab.log('AC6 UPDATE now ' + now + ', found ' + JSON.stringify(f).slice(0, 1500));
       if (f.hasNewSoftVersion === 'false') {
         if ((old.read('sysTime').sysTime || {}).internetState !== 'true') return no('لا يوجد إنترنت في الراوتر، فلم يستطع البحث. لم يُثبَّت شيء.');
@@ -1475,6 +1555,10 @@ var PROVEN = {
     'مدة تشغيل الجهاز': 'منقول إلى شموسة', 'الحظر': 'منقول إلى شموسة',
     'إعادة تشغيل': 'منقول إلى شموسة', 'التحديث': 'منقول إلى شموسة',
     'الإدارة عن بعد': 'المختبر فقط'
+  },
+  'Tenda AC6': {
+    'الدخول': 'المختبر فقط', 'اسم الشبكة': 'المختبر فقط', 'رمز الشبكة': 'المختبر فقط', 'عدد المتصلين': 'المختبر فقط',
+    'إعادة تشغيل': 'المختبر فقط', 'الإدارة عن بعد': 'المختبر فقط'
   },
   'TP-Link WR940N': {
     'الدخول': 'منقول إلى شموسة', 'اسم الشبكة': 'منقول إلى شموسة', 'رمز الشبكة': 'منقول إلى شموسة', 'عدد المتصلين': 'منقول إلى شموسة',
