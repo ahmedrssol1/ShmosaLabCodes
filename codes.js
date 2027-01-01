@@ -21,7 +21,7 @@
 // The reply can carry rows: [{ title, text, button, want, confirm }], firmware, and address (the device's own on the internet side).
 // undo: the want that takes a change back. keep('backup:' + step, ...) makes «إرجاع» appear for that step; what is kept is encrypted.
 // A change that was sent must be read back before it is called done: a code is never run a second time by itself.
-var CODES_VERSION = '90';
+var CODES_VERSION = '91';
 // Raised together with Codes.BUILD when the screens change, so an older app says that it needs a new build.
 var LAB_BUILD = 15;
 
@@ -3009,9 +3009,11 @@ var CODES = [
     // The name and key of a Deco: admin/wireless?form=wlan holds, for each band, the home network under "host" and the
     // guest one beside it, with names and keys in base64. Only the name and key of "host" change, on every band it
     // has and in one order. The main unit passes them on to the others. A Deco M4R (1.8.2) answers 500 and changes
-    // nothing, the same whether the name and key go alone, with the rest of "host", or inside the whole answer. So the
-    // order is sent once through a sign-in of the code's own, which can open that answer and tell why.
-    id: 'deco-wifi', step: 'تغيير الاسم والرمز', kind: 'router', devices: /^(?!time:).*\bdeco\b/i, change: true,
+    // nothing, the same whether the name and key go alone, with the rest of "host", or inside the whole answer. The
+    // answer, once opened, is a fault of its own program: "attempt to index global 'mode' (a nil value)"; and its page
+    // only shows the Wi-Fi. So the M4R is left out (see SKIP) until a new version of it, and the other models may try:
+    // one order, through a sign-in of the code's own, which can open a refusal and tell why.
+    id: 'deco-wifi', step: 'تغيير الاسم والرمز', kind: 'router', devices: /^(?!time:)(?!.*\bdeco\s*m4r\b).*\bdeco\b/i, change: true,
     run: function (env) {
       var KEPT = ' لم يتغير شيء.', want = env.want, WLAN = 'admin/wireless?form=wlan', rest = '', raw = null, web = null;
       function no(text) { return { ok: false, text: text }; }
@@ -4151,6 +4153,7 @@ var FAMILIES = [
 var HOW = [
   // Codes 2 searched nine of the Deco M4R's own readings (1.8.2): none holds a running time.
   { kind: 'router', devices: /deco/i, step: 'مدة تشغيل الجهاز', text: 'غير مدعومة على هذا الراوتر' },
+  { kind: 'router', devices: /\bdeco\s*m4r\b/i, step: 'تغيير الاسم والرمز', text: 'غير مدعومة على هذا الراوتر (من تطبيق Deco فقط)' },
   // The WR940N updates from a file only, and its menu has no remote management page.
   { kind: 'router', devices: /wr940n/i, step: 'التحديث', text: 'غير مدعومة على هذا الراوتر (التحديث بملف فقط)' },
   { kind: 'router', devices: /wr940n/i, step: 'الإدارة عن بعد', text: 'غير مدعومة على هذا الراوتر' },
@@ -4185,6 +4188,8 @@ var SKIP = [
   { kind: 'router', devices: /deco/i, step: 'مدة تشغيل الجهاز' },
   // A Deco keeps hours for a device in TP-Link's own app only; its page has none.
   { kind: 'router', devices: /deco/i, step: 'وقت الاتصال' },
+  // The M4R's own program (1.8.2) breaks on the order, whatever it holds: "attempt to index global 'mode' (a nil value)".
+  { kind: 'router', devices: /\bdeco\s*m4r\b/i, step: 'تغيير الاسم والرمز' },
   { kind: 'router', devices: /wr940n/i, step: 'التحديث' },
   { kind: 'router', devices: /wr940n/i, step: 'الإدارة عن بعد' },
   { kind: 'router', devices: /huawei/i, step: 'الإدارة عن بعد' }
