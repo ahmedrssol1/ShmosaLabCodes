@@ -15,7 +15,7 @@
 //      decoRaw(path, payload, plain) (whole answer; only in newer builds), onu(path, body), http(method, url, headers, body), time(seconds), log, sleep, secret, md5,
 //      keep(name, value), kept(name) (remembered on the phone for this router; only in newer builds),
 //      sha256, aesEncrypt(key, iv, text), aesDecrypt(key, iv, base64), progress.
-var CODES_VERSION = '81';
+var CODES_VERSION = '82';
 // Raised together with Codes.BUILD when the screens change, so an older app says that it needs a new build.
 var LAB_BUILD = 13;
 
@@ -448,6 +448,12 @@ function otherWayBack(env, before) {
   return 'الاسم والرمز اللذان ظهرا في النافذة يخصان راوتراً آخر. اضغط «إرجاع القديم» مرة أخرى ليظهر المحفوظ لهذا الراوتر.';
 }
 
+// 8:00 and Arabic digits are what people type.
+function hourOf(t) {
+  t = String(t || '').trim().replace(/[\u0660-\u0669]/g, function (c) { return c.charCodeAt(0) - 0x660; }).replace(/[\u06F0-\u06F9]/g, function (c) { return c.charCodeAt(0) - 0x6F0; });
+  return /^\d:/.test(t) ? '0' + t : t;
+}
+
 // The report hides whatever follows words like "password=", which is just the part of a script that is needed.
 function readable(code) { return code.replace(/\s+/g, ' ').replace(/passw/gi, 'pass_w').replace(/pwd/gi, 'p_wd').replace(/psk/gi, 'p_sk').replace(/token/gi, 'tok_en').replace(/cookie/gi, 'cook_ie').replace(/secret/gi, 'sec_ret').replace(/authorization/gi, 'author_ization'); }
 
@@ -871,7 +877,7 @@ function decoAcs() {
 
 // Makes the router report to the server in env.server, in one press; a server that is there already is replaced,
 // after its setting was kept on the phone. env.want 'off' takes it back. What counts is what the router says
-// afterwards. Linked and taken back on a Deco M4R; only read on an Archer C80 so far.
+// afterwards. Linked and taken back on a Deco M4R and an Archer C6; only read on an Archer C80 so far.
 function serverLink(env) {
   function no(text) { return { ok: false, text: text }; }
   if (!env.server) return no('تحتاج هذه الخطوة تطبيق مختبر أحدث. لم يتغير شيء.');
@@ -2189,11 +2195,6 @@ var CODES = [
         throw last;
       }
       function get(path) { var a = Lab.http('GET', 'http://' + env.host + path, { 'Referer': 'http://' + env.host + '/' }); return Number(a.code) === 200 ? a.body || '' : ''; }
-      // 8:00 and Arabic digits are what people type.
-      function hour(t) {
-        t = String(t || '').trim().replace(/[\u0660-\u0669]/g, function (c) { return c.charCodeAt(0) - 0x660; }).replace(/[\u06F0-\u06F9]/g, function (c) { return c.charCodeAt(0) - 0x6F0; });
-        return /^\d:/.test(t) ? '0' + t : t;
-      }
       function macs(r) { return (r.deviceList || []).map(function (d) { return norm(d.mac); }); }
       function mine(r, mac) { return OURS.test(r.groupName || '') && macs(r).length === 1 && (!mac || macs(r)[0] === mac); }
       function hours(r) { return (r.allowDateList || []).filter(function (x) { return yes(x.accessEn); }).map(function (x) { return String(x.accessTime); }).join('، '); }
@@ -2230,7 +2231,7 @@ var CODES = [
       var single = /CONFIG_WEB_PROD_BUSINESS["']?\]?\s*[=:]\s*["']y["']/.test(config);
       var rest = rules.filter(function (r) { return r !== old; }), rule = null;
       if (want !== 'off') {
-        var from = hour(env.from), to = hour(env.to);
+        var from = hourOf(env.from), to = hourOf(env.to);
         if (want === 'try') {
           // Cut off now; the allowed hours begin in three minutes by the router's own clock, and it opens by itself.
           var base = time === null ? mobile : time;
@@ -2276,6 +2277,241 @@ var CODES = [
       if (!rule) return { ok: true, value: 'أُلغي الوقت عن ' + who(old) + '، وقرأت ذلك من الراوتر.' + note };
       if (want === 'try') return { ok: true, value: 'بدأت التجربة على ' + who(rule) + '. يجب أن ينقطع عنه الإنترنت الآن، ويعود وحده الساعة ' + from + (time === null ? '' : ' بساعة الراوتر') + '. يمكنك إغلاق التطبيق أو إطفاء واي فاي هاتفك.\nبعد أن يعود، اضغط «إلغاء الوقت»، وإلا ينقطع هذه الدقائق كل يوم.' + (old ? '\nالوقت الذي كان محفوظاً له: ' + hours(old) + '. احفظه من جديد بعد التجربة.' : '') + note };
       return { ok: true, value: 'حُفظ الوقت في الراوتر: إنترنت ' + who(rule) + ' يعمل من ' + from + ' إلى ' + to + ' كل يوم، وينقطع خارجه. قرأت ذلك من الراوتر.' + note };
+    }
+  },
+  {
+    // Hours of internet for one device on an Archer C6 or C80, kept by the router: its parental controls (block 55, the
+    // one the blocking uses) have a bed time, which is the rest of the day. Four profiles share 32 devices, so devices
+    // with the same hours share a profile of ours, named by them (ShmosaT08002300). Other profiles go back as they were.
+    id: 'archer-time', step: 'وقت الاتصال', kind: 'router', devices: /^time:.*archer\s*c(?:6|80)\b/i, change: true,
+    run: function (env) {
+      var KEPT = ' لم يتغير شيء.', want = env.want, BLOCK = '55|1,0,0', OURS = /^ShmosaT\d{8}$/, NOBODY = '00:00:00:00:00:00';
+      var BED = ['enableWorkdayBedTime', 'workdayBedTimeBegin', 'workdayBedTimeEnd', 'enableWeekendBedTime', 'weekendBedTimeBegin', 'weekendBedTimeEnd'];
+      var DAYS = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'];
+      var KEYS = ['rName', 'enableWorkdayTimeLimit', 'workdayDailyTime', 'enableWeekendTimeLimit', 'weekendDailyTime'].concat(BED, ['block', 'curFilterMode', 'website', 'websiteWhite'], DAYS);
+      function no(text) { return { ok: false, text: text }; }
+      function norm(m) { return String(m || '').toUpperCase().replace(/-/g, ':'); }
+      function two(n) { return ('0' + n).slice(-2); }
+      function clock(min) { min = (Number(min) + 1440) % 1440; return two(Math.floor(min / 60)) + ':' + two(min % 60); }
+      function minutes(t) { return Number(t.slice(0, 2)) * 60 + Number(t.slice(3)); }
+      function plain(t) { try { return decodeURIComponent(t); } catch (e) { return t; } }
+      function get(path) { try { var a = Lab.http('GET', 'http://' + env.host + path, { 'Referer': 'http://' + env.host + '/' }); return Number(a.code) === 200 ? a.body || '' : ''; } catch (e) { return ''; } }
+      function table() {
+        var text = Lab.c80(BLOCK), t = { on: '', f: {}, devices: [] };
+        if (text.indexOf('id ' + BLOCK) < 0) return null;
+        text.split(/\r?\n/).forEach(function (l) {
+          var m = /^(\w+) (\d+)(?: (.*))?$/.exec(l);
+          if (!m) return;
+          if (m[1] === 'enable') t.on = m[2]; else t.f[m[1] + ' ' + m[2]] = m[3] || '';
+        });
+        for (var i = 0; i < 32; i++) {
+          var mac = norm(t.f['cMac ' + i]), owner = t.f['cOwnerId ' + i] || '0';
+          if (mac && mac !== NOBODY && owner !== '0') t.devices.push({ mac: mac, name: t.f['cName ' + i] || '', type: t.f['cType ' + i] || '0', owner: owner });
+        }
+        return t;
+      }
+      function name(t, p) { return (t.f['rName ' + p] || '').trim(); }
+      function members(t, p) { return t.devices.filter(function (d) { return d.owner === t.f['ruleId ' + p]; }); }
+      function profileOf(t, mac) { return [0, 1, 2, 3].filter(function (p) { return name(t, p) && members(t, p).some(function (d) { return d.mac === mac; }); })[0]; }
+      function hours(t, p) { return clock(t.f['workdayBedTimeEnd ' + p]) + '-' + clock(t.f['workdayBedTimeBegin ' + p]); }
+      function works(t, p) { return t.on === '1' && t.f['enableWorkdayBedTime ' + p] === '1' && t.f['enableWeekendBedTime ' + p] === '1'; }
+      function body(t) {
+        var lines = ['id ' + BLOCK, 'enable ' + t.on];
+        [0, 1, 2, 3].filter(function (p) { return name(t, p); }).forEach(function (p) {
+          KEYS.forEach(function (k) { var v = t.f[k + ' ' + p]; lines.push(k + ' ' + p + ' ' + (v === undefined ? (/DailyTime/.test(k) ? '30' : /^website/.test(k) ? '' : '0') : v)); });
+        });
+        for (var i = 0; i < 32; i++) lines.push('cOwnerId ' + i + ' ' + (t.devices[i] ? t.devices[i].owner : '0'));
+        t.devices.forEach(function (d, i) { lines.push('cType ' + i + ' ' + d.type, 'cName ' + i + ' ' + d.name, 'cMac ' + i + ' ' + d.mac.replace(/:/g, '-')); });
+        return lines.join('\r\n');
+      }
+      // Nothing private: no names, no addresses.
+      function shape(t) { return 'on ' + t.on + ' | ' + [0, 1, 2, 3].map(function (p) { return p + ':' + (OURS.test(name(t, p)) ? name(t, p) : name(t, p) ? '*' : '-') + ' id ' + t.f['ruleId ' + p] + ' devices ' + members(t, p).length + ' ' + BED.concat(DAYS, ['block']).map(function (k) { return t.f[k + ' ' + p]; }).join(','); }).join(' | '); }
+      // How its own page writes the bed time, for the report: where its scripts are is not known yet.
+      function look() {
+        var seen = {}, todo = [], found = '';
+        ['/', '/js/su/frame1.js', '/js/su/frame2.js', '/js/app/url.js'].forEach(function (x) {
+          (get(x).match(/["'][\w.\/-]*(?:parent|modules\/|\.js)[\w.\/-]*["']/gi) || []).forEach(function (w) { w = w.slice(1, -1); if (!seen[w]) { seen[w] = 1; todo.push(w); } });
+        });
+        Lab.log('ARCHER TIME paths ' + todo.join(' ').slice(0, 1800));
+        todo.filter(function (w) { return /parent/i.test(w); }).slice(0, 6).forEach(function (w) {
+          var path = (w[0] === '/' ? '' : '/') + w, code = get(path) || get(path + '.js') || get('/js' + path + '.js'), at = code.search(/BedTime/);
+          if (at >= 0) found += ' [' + w + '] ' + code.slice(Math.max(0, at - 600), at + 1800);
+        });
+        if (found) Lab.log('ARCHER TIME page' + readable(found).slice(0, 5000));
+      }
+      if (!/^(read|try|save|off)$/.test(want || '')) return no('اختر من قسم «وقت الاتصال».' + KEPT);
+
+      Lab.progress('يقرأ قواعد الوقت');
+      var t = table();
+      if (!t) return no('لم أستطع قراءة الرقابة الأبوية من الراوتر.' + KEPT);
+      Lab.log('ARCHER TIME before ' + shape(t));
+      if (!/^[01]$/.test(t.on) || BED.some(function (k) { return !/^\d+$/.test(t.f[k + ' 0'] || ''); })) return no('لم أجد «وقت النوم» كما أعرفه في هذا الراوتر.' + KEPT);
+
+      // The router goes by its own clock. Which block holds it is taken from the names in its own script.
+      var time = null, phone = new Date(), mobile = phone.getHours() * 60 + phone.getMinutes(), m, re = /\b(\w*(?:TIME|CLOCK|DATE)\w*)_DATA_ID=(\d+)/g, script = get('/js/su/frame2.js'), clocks = [];
+      while ((m = re.exec(script))) if (!/TIMEOUT|UPTIME|UPDATE|RUNTIME|REBOOT|SCHEDULE|WIFI|WLAN/.test(m[1])) clocks.push([m[1], m[2]]);
+      clocks.sort(function (a, b) { return (/SYS/.test(b[0]) ? 1 : 0) - (/SYS/.test(a[0]) ? 1 : 0); });
+      clocks.slice(0, 4).forEach(function (c) {
+        if (time !== null) return;
+        try {
+          var text = Lab.c80(c[1] + '|1,0,0'), h = /^hours? (?:0 )?(\d{1,2})\s*$/im.exec(text), n = /^min(?:ute)?s? (?:0 )?(\d{1,2})\s*$/im.exec(text), both = /^\w*time\w* .*?\b(\d{1,2}):(\d{2}):\d{2}/im.exec(text);
+          if (h && n) time = Number(h[1]) * 60 + Number(n[1]); else if (both) time = Number(both[1]) * 60 + Number(both[2]);
+          Lab.log('ARCHER TIME clock ' + c.join(' ') + ': ' + text.replace(/\s*\r?\n/g, ' | ').slice(0, 400));
+        } catch (e) { }
+      });
+      Lab.log('ARCHER TIME router clock ' + (time === null ? 'unknown' : clock(time)) + ', phone ' + clock(mobile) + ', names ' + clocks.map(function (c) { return c[0]; }).join(' ').slice(0, 300));
+      var gap = time === null ? 0 : Math.min((time - mobile + 1440) % 1440, (mobile - time + 1440) % 1440);
+      var note = time === null ? '\nلم أقرأ ساعة الراوتر، فتأكد من صفحته أنها صحيحة، لأنه يعمل بها.' : gap > 3 ? '\nتنبيه: ساعة الراوتر ' + clock(time) + ' وساعة هاتفك ' + clock(mobile) + '. الراوتر يعمل بساعته هو، فصحّحها من صفحته.' : '';
+      function label(d) { return plain(d.name) || d.mac; }
+
+      if (want === 'read') {
+        look();
+        var list = [0, 1, 2, 3].filter(function (p) { return OURS.test(name(t, p)) && members(t, p).length; });
+        var others = [0, 1, 2, 3].filter(function (p) { return name(t, p) && !/^Shmosa(T\d{8})?$/.test(name(t, p)); }).length;
+        return { ok: true, value: (list.length ? list.map(function (p) { return members(t, p).map(label).join('، ') + ': الإنترنت ' + hours(t, p) + (works(t, p) ? '' : ' (متوقف)'); }).join('\n') : 'لا يوجد وقت محدد لأي جهاز.') +
+          (others ? '\nقواعد أخرى أضفتها من صفحة الراوتر: ' + others : '') + (time === null ? '' : '\nساعة الراوتر: ' + clock(time)) + note };
+      }
+      var mac = norm(env.mac);
+      if (!/^([0-9A-F]{2}:){5}[0-9A-F]{2}$/.test(mac)) return no('اختر جهازاً أولاً.' + KEPT);
+      var at = profileOf(t, mac), old = at !== undefined && OURS.test(name(t, at)) ? { hours: hours(t, at), device: t.devices.filter(function (d) { return d.mac === mac; })[0] } : null;
+      if (want === 'off' && !old) return { ok: true, value: 'لا يوجد وقت أضافه المختبر لهذا الجهاز.' + KEPT };
+      if (at !== undefined && !old) return no((name(t, at) === 'Shmosa' ? 'هذا الجهاز محظور الآن. ألغِ حظره أولاً، ثم حدّد الوقت.' : 'هذا الجهاز داخل قاعدة أضفتها من صفحة الراوتر، فلن أغيّرها.') + KEPT);
+      if (want !== 'off' && t.on === '0' && [0, 1, 2, 3].some(function (p) { return name(t, p) && !OURS.test(name(t, p)) && members(t, p).length; })) return no('الرقابة الأبوية مطفأة في الراوتر وفيها قواعد محفوظة، وتشغيلها يشغّل تلك القواعد أيضاً. راجعها من صفحة الراوتر أولاً.' + KEPT);
+
+      var rest = t.devices.filter(function (d) { return d.mac !== mac; }).length, from = '', to = '', device = old && old.device, p;
+      t.devices = t.devices.filter(function (d) { return d.mac !== mac; });
+      if (want !== 'off') {
+        from = hourOf(env.from); to = hourOf(env.to);
+        if (want === 'try') {
+          // Cut off since a minute ago; the router gives it back in three minutes by itself.
+          var base = time === null ? mobile : time;
+          from = clock(base + 3);
+          to = clock(base - 1);
+        }
+        if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(from) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(to) || from === to) return no('اكتب الوقت هكذا: من 08:00 إلى 23:00.' + KEPT);
+        if (!device) {
+          var rows = {};
+          ['13|1,0,0', '9|1,0,0'].forEach(function (b) { Lab.c80(b).split(/\r?\n/).forEach(function (l) { var x = /^(\w+) (\d+)(?: (.*))?$/.exec(l); if (x) { var k = b + x[2]; (rows[k] = rows[k] || {})[x[1]] = x[3] || ''; } }); });
+          Object.keys(rows).forEach(function (k) { var d = rows[k]; if (!device && norm(d.mac) === mac) device = { mac: mac, name: (d.name || d.hostName || mac).replace(/ /g, '%20'), type: '0' }; });
+        }
+        if (!device) return no('لم يعد هذا الجهاز متصلاً. حدّث القائمة ثم أعد المحاولة.' + KEPT);
+        if (t.devices.length >= 32) return no('قائمة الأجهزة في الراوتر ممتلئة (32).' + KEPT);
+        var title = 'ShmosaT' + (from + to).replace(/:/g, '');
+        function first(ok) { return [0, 1, 2, 3].filter(ok)[0]; }
+        p = first(function (x) { return name(t, x) === title; });
+        if (p === undefined) p = first(function (x) { return OURS.test(name(t, x)) && !members(t, x).length; });
+        if (p === undefined) p = first(function (x) { return !name(t, x); });
+        if (p === undefined) return no('هذا الراوتر يقبل 4 قواعد فقط، وكلها مستعملة. اختر وقتاً محفوظاً لجهاز آخر، أو احذف قاعدة من صفحة الراوتر.' + KEPT);
+        KEYS.forEach(function (k) { delete t.f[k + ' ' + p]; });
+        var ids = [0, 1, 2, 3].filter(function (x) { return x !== p && name(t, x); }).map(function (x) { return t.f['ruleId ' + x]; }), id = t.f['ruleId ' + p];
+        if (!/^[1-9]\d*$/.test(id || '') || ids.indexOf(id) >= 0) id = [1, 2, 3, 4].map(String).filter(function (x) { return ids.indexOf(x) < 0; })[0];
+        t.f['ruleId ' + p] = id;
+        t.f['rName ' + p] = title;
+        // The same for working days and the weekend, and for every day, whichever way the router divides the week.
+        ['enableWorkdayBedTime', 'enableWeekendBedTime'].concat(DAYS).forEach(function (k) { t.f[k + ' ' + p] = '1'; });
+        ['workday', 'weekend'].forEach(function (k) { t.f[k + 'BedTimeBegin ' + p] = String(minutes(to)); t.f[k + 'BedTimeEnd ' + p] = String(minutes(from)); });
+        t.on = '1';
+        t.devices.push({ mac: mac, name: device.name, type: device.type, owner: id });
+      }
+      Lab.progress(want === 'off' ? 'يلغي الوقت' : 'يحفظ الوقت في الراوتر');
+      // Sent once; what counts is what the router says afterwards.
+      var said = '';
+      try { said = Lab.c80(body(t), 'code=1&asyn=0').trim().slice(0, 5); } catch (e) { said = String(e.message).slice(0, 80); }
+      function done(x) {
+        var q = profileOf(x, mac);
+        return want === 'off' ? q === undefined : q !== undefined && name(x, q) === name(t, p) && works(x, q) && hours(x, q) === from + '-' + to && x.f['weekendBedTimeBegin ' + q] === x.f['workdayBedTimeBegin ' + q] && x.f['weekendBedTimeEnd ' + q] === x.f['workdayBedTimeEnd ' + q];
+      }
+      var now = null;
+      for (var i = 0; i < 4; i++) {
+        Lab.sleep(2000);
+        try { now = table() || now; } catch (e) { }
+        if (now && done(now)) break;
+      }
+      Lab.log('ARCHER TIME ' + want + ' -> ' + said + ', wanted ' + shape(t) + ' ## now ' + (now ? shape(now) : 'nothing'));
+      if (!now) return no('أُرسل الأمر (' + said + ')، ولم أستطع القراءة بعده. اضغط «قراءة» بعد دقيقة.');
+      if (!done(now)) { look(); return no('لم يؤكد الراوتر ' + (want === 'off' ? 'إلغاء الوقت' : 'حفظ الوقت') + ' (' + said + '). أرسل تقرير هذه المحاولة.'); }
+      if (now.devices.filter(function (d) { return d.mac !== mac; }).length !== rest) note += '\nتنبيه: تغيّر عدد الأجهزة في القواعد الأخرى. راجعها من صفحة الراوتر.';
+      if (want === 'off') return { ok: true, value: 'أُلغي الوقت عن ' + label(old.device) + '، وقرأت ذلك من الراوتر.' + note };
+      if (want === 'try') return { ok: true, value: 'بدأت التجربة على ' + label(device) + '. يجب أن ينقطع عنه الإنترنت الآن، ويعود وحده الساعة ' + from + (time === null ? '' : ' بساعة الراوتر') + '. يمكنك إغلاق التطبيق أو إطفاء واي فاي هاتفك.\nبعد أن يعود، اضغط «إلغاء الوقت»، وإلا ينقطع هذه الدقائق كل يوم.' + (old ? '\nالوقت الذي كان محفوظاً له: ' + old.hours + '. احفظه من جديد بعد التجربة.' : '') + note };
+      return { ok: true, value: 'حُفظ الوقت في الراوتر: إنترنت ' + label(device) + ' يعمل من ' + from + ' إلى ' + to + ' كل يوم، وينقطع خارجه. قرأت ذلك من الراوتر.' + note };
+    }
+  },
+  {
+    // The name and key of an Archer C6 or C80, written as the main app does: cSsid and cPskSecret of the two home
+    // networks (33|1,1,0 and 33|2,1,0) in one order. The guest network is left alone.
+    id: 'archer-wifi', step: 'تغيير الاسم والرمز', kind: 'router', devices: /^(?!time:).*archer\s*c(?:6|80)\b/i, change: true,
+    run: function (env) {
+      var KEPT = ' لم يتغير شيء.', want = env.want, BANDS = ['33|1,1,0', '33|2,1,0'];
+      function no(text) { return { ok: false, text: text }; }
+      function kept(name) { try { return JSON.parse(Lab.kept(name) || 'null'); } catch (e) { return null; } }
+      function keep(name, value) { Lab.keep(name, value ? JSON.stringify(value) : null); }
+      function sign(w) { return Lab.sha256([w.ssid, w.key, w.ssid5, w.key5].join('\n')); }
+      // The router keeps spaces and percent signs percent-encoded.
+      function code(x) { return x.replace(/%/g, '%25').replace(/ /g, '%20'); }
+      function plain(x) { try { return decodeURIComponent(x); } catch (e) { return x; } }
+      function names(w) { return w.ssid === w.ssid5 ? '«' + w.ssid + '»' : '«' + w.ssid + '» و«' + w.ssid5 + '» (5G)'; }
+      function read() {
+        var o = {}, at = '';
+        Lab.c80(BANDS.join('#')).split(/\r?\n/).forEach(function (l) {
+          var n = l.indexOf(' '), k = n < 0 ? l : l.slice(0, n), v = n < 0 ? '' : l.slice(n + 1);
+          if (k === 'id') { at = v.trim(); o[at] = {}; } else if (at) o[at][k] = v;
+        });
+        if (BANDS.some(function (b) { return !o[b] || !o[b].cSsid || o[b].cPskSecret === undefined; })) return null;
+        var w = { ssid: plain(o[BANDS[0]].cSsid), key: plain(o[BANDS[0]].cPskSecret), ssid5: plain(o[BANDS[1]].cSsid), key5: plain(o[BANDS[1]].cPskSecret) };
+        [w.key, w.key5].forEach(function (k) { if (k.length >= 8) { Lab.secret(k); Lab.secret(code(k)); } });
+        return w;
+      }
+      if (env.ssid === undefined) return no('هذا الزر يحتاج نسخة المختبر الجديدة، ففيها خانتا الاسم والرمز.' + KEPT);
+      if (!/^(change|verify|restore)$/.test(want || '')) return no('افتح «تغيير اسم الشبكة ورمزها» واكتب الاسم والرمز.' + KEPT);
+      if (env.key) Lab.secret(env.key);
+      var now = read(), last = kept('wifi-new'), before = kept('wifi-old');
+      if (!now) return no('لم أستطع قراءة إعداد الشبكتين من الراوتر.' + KEPT);
+      if (want === 'verify') {
+        if (!last && env.ssid && env.key) { var typed = { ssid: String(env.ssid), key: String(env.key), ssid5: String(env.ssid), key5: String(env.key) }; last = { ssid: typed.ssid, sign: sign(typed) }; }
+        if (!last) return no('لا يوجد تغيير محفوظ لهذا الراوتر. اكتب الاسم والرمز في الخانتين ثم اضغط «تأكيد التغيير». اسم الشبكة الآن: ' + names(now));
+        if (sign(now) === last.sign) return { ok: true, value: 'تأكد التغيير: قرأت من الراوتر الاسم ' + names(now) + '، والرمز مطابق للمطلوب في الشبكتين.' };
+        return no('لم يُحفظ التغيير كما أُرسل. في الراوتر الآن: ' + names(now) + '. المطلوب كان «' + last.ssid + '».');
+      }
+      var to = { ssid: String(env.ssid), key: String(env.key || ''), ssid5: String(env.ssid), key5: String(env.key || '') };
+      if (want === 'restore') {
+        if (!before || !before.ssid5) return no('لا يوجد اسم ورمز قديمان محفوظان لهذا الراوتر. اكتب القديمين في الخانتين واضغط «تغيير».' + KEPT);
+        to = before;
+        [to.key, to.key5].forEach(function (k) { Lab.secret(k); });
+        var other = otherWayBack(env, before);
+        if (other) return no(other + KEPT);
+      }
+      if ([to.ssid, to.ssid5].some(function (x) { return !x.trim() || x !== x.trim() || /[\r\n]/.test(x) || unescape(encodeURIComponent(x)).length > 32; })) return no('اسم الشبكة يجب أن يكون من 1 إلى 32 حرفاً (الحرف العربي يُحسب حرفين)، بلا فراغ في أوله أو آخره.' + KEPT);
+      if ([to.key, to.key5].some(function (x) { return !/^[\x21-\x7e]{8,63}$/.test(x); })) return no('الرمز يجب أن يكون من 8 إلى 63 حرفاً إنجليزياً أو رقماً، بلا فراغات.' + KEPT);
+      if (now.key.length < 8 || now.key5.length < 8) return no('إحدى الشبكتين بلا رمز الآن. فعّل الحماية من صفحة الراوتر أولاً.' + KEPT);
+      if (sign(now) === sign(to)) return { ok: true, value: 'هذا هو الاسم والرمز الموجودان الآن.' + KEPT };
+
+      // Written before the order, in case the phone is cut off: the way back, and what to look for afterwards.
+      keep('wifi-old', now);
+      keep('wifi-new', { ssid: to.ssid, sign: sign(to) });
+      [to.key, to.key5].forEach(function (k) { Lab.secret(code(k)); });
+      Lab.progress('يرسل الاسم والرمز');
+      var said = '', lost = false;
+      // Sent once and never repeated.
+      try {
+        said = Lab.c80([[BANDS[0], to.ssid, to.key], [BANDS[1], to.ssid5, to.key5]].map(function (b) { return 'id ' + b[0] + '\r\ncSsid ' + code(b[1]) + '\r\ncPskSecret ' + code(b[2]); }).join('\r\n'), 'code=1&asyn=0').trim().slice(0, 5);
+      } catch (e) { lost = true; said = String(e.message).slice(0, 80); }
+      Lab.log('ARCHER WIFI ' + want + ' -> ' + said);
+      if (!lost && said !== '00000') {
+        keep('wifi-new', last);
+        keep('wifi-old', before);
+        return no('لم يقبل الراوتر التغيير (' + said + ').');
+      }
+      var out = lost;
+      for (var i = 0; i < 4 && !out; i++) {
+        Lab.sleep(2500);
+        var seen = null;
+        try { seen = read(); } catch (e) { out = true; }
+        if (seen && sign(seen) === sign(to)) return { ok: true, value: 'تغيّر الاسم إلى ' + names(to) + ' مع الرمز المطلوب، وقرأت ذلك من الراوتر بعد الحفظ.' };
+      }
+      var then = ' اتصل الآن بشبكة ' + names(to) + ' بالرمز ' + (want === 'restore' ? 'القديم' : 'الجديد') + '، ثم اضغط «تأكيد التغيير».';
+      if (lost) return no('أُرسل، بانتظار التأكيد: انقطع الواي فاي قبل وصول الرد، وهذا طبيعي.' + then + ' إذا لم تظهر الشبكة، فابحث عن الاسم السابق.');
+      if (!out) return no('قبل الراوتر الأمر، لكن الاسم والرمز لم يتغيرا بعد عند القراءة. انتظر دقيقة ثم اضغط «تأكيد التغيير».');
+      return { ok: true, value: 'قبل الراوتر التغيير، وانقطع الواي فاي كما هو متوقع.' + then };
     }
   },
   {
