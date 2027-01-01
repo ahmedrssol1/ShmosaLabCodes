@@ -14,7 +14,7 @@
 //      decoRaw(path, payload, plain) (whole answer; only in newer builds), onu(path, body), http(method, url, headers, body), time(seconds), log, sleep, secret, md5,
 //      keep(name, value), kept(name) (remembered on the phone for this router; only in newer builds),
 //      sha256, aesEncrypt(key, iv, text), aesDecrypt(key, iv, base64), progress.
-var CODES_VERSION = '77';
+var CODES_VERSION = '78';
 // Raised together with Codes.BUILD when the screens change, so an older app says that it needs a new build.
 var LAB_BUILD = 12;
 
@@ -2027,6 +2027,130 @@ var CODES = [
       if (lost) return no('أُرسل، بانتظار التأكيد: انقطع الواي فاي قبل وصول الرد، وهذا طبيعي.' + then + ' إذا لم تظهر الشبكة، فابحث عن الاسم السابق.');
       if (!out) return no('قبل الراوتر الأمر، لكن الاسم والرمز لم يتغيرا بعد عند القراءة. انتظر دقيقة ثم اضغط «تأكيد التغيير».');
       return { ok: true, value: 'قبل الراوتر التغيير، وانقطع الواي فاي كما هو متوقع.' + then };
+    }
+  },
+  {
+    // Does the router itself keep hours for one device, so that they hold while the parent's phone is away? Reading
+    // only. It runs with every sign-in and reading, so each report tells; how the hours are written goes to the log.
+    id: 'time-way', step: 'وقت الاتصال في الراوتر', kind: 'router', devices: /tenda|archer|\bc6\b|c80|wr845n|wr940n|huawei/i, change: false,
+    run: function (env) {
+      var d = env.device || '', tail = [], KEPT = ' لم يتغير شيء.';
+      function no(text) { finish(); return { ok: false, text: text + KEPT }; }
+      function yes(where) { finish(); return { ok: true, value: 'موجود (' + where + ')' }; }
+      function none() { finish(); return { ok: true, value: 'غير موجود في هذا الراوتر' }; }
+      // Last in the log, whose end is what a long report keeps.
+      function finish() { tail.forEach(function (x) { Lab.log(x); }); }
+      function put(name, code) { code = readable(code); for (var i = 0; i < code.length; i += 3500) tail.push('TIME ' + name + ' ' + code.slice(i, i + 3500)); }
+      // The parts of a script around some words, joined where they touch.
+      function near(name, code, words, before, after, most) {
+        var re = new RegExp(words, 'g'), m, spans = [];
+        code = String(code || '').replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/\s+/g, ' ');
+        while ((m = re.exec(code))) {
+          if (!m[0]) { re.lastIndex++; continue; }
+          var from = Math.max(0, m.index - before), to = Math.min(code.length, m.index + after), last = spans[spans.length - 1];
+          if (last && from <= last[1]) last[1] = Math.max(last[1], to); else spans.push([from, to]);
+        }
+        if (spans.length) put('[' + name + ' ' + code.length + ']', spans.map(function (x) { return code.slice(x[0], x[1]); }).join(' ~~ ').slice(0, most));
+        return spans.length;
+      }
+      // What the router holds now, without the names, addresses and sites of the family's devices.
+      function state(name, o) {
+        tail.push('TIME now ' + name + ' ' + (o ? JSON.stringify(o, function (k, v) { return v && typeof v !== 'object' && /name|remark|mac|url|site|host|brand|pwd|pass|key/i.test(k) ? '*' : v; }).slice(0, 2500) : 'no answer'));
+      }
+      Lab.progress('يبحث عن وقت الاتصال في الراوتر');
+
+      if (/huawei/i.test(d)) {
+        var h = Huawei(env), not = h.login();
+        if (not) return no(not);
+        try {
+          var rules = h.get('ntwk/timecontrol');
+          state('timecontrol', rules);
+          near('parentcontrol.js', h.page('/views/parentcontrol/parentcontrol.js').body, 'DailyFrom|timecontrol', 300, 900, 6000);
+          return Array.isArray(rules) ? yes('قاعدة الوقت') : no('لم أستطع قراءة قاعدة الوقت.');
+        } finally { h.logout(); }
+      }
+
+      if (/wr845n/i.test(d)) {
+        var t = TpCgi(env), why = t.login();
+        if (why) return no(why);
+        var plan = t.ask(5, 'TASK_SCHEDULE', ['entryName', 'isParentCtrl']), edit = t.script(t.get('/main/fwScheEdit.htm'));
+        state('TASK_SCHEDULE', plan);
+        put('[fwScheEdit.htm ' + edit.length + ']', edit.slice(0, 7000));
+        return plan && /TASK_SCHEDULE/.test(edit) ? yes('جدول مع قاعدة الحظر') : plan || edit ? no('وجدت جزءاً من الجدول فقط. أرسل تقرير الراوتر كاملاً.') : no('لم أستطع قراءة صفحة الوقت من الراوتر.');
+      }
+
+      if (/wr940n/i.test(d)) {
+        var list = Lab.tplink('AccessCtrlTimeSchedRpm.htm') || '', add = Lab.tplink('AccessCtrlTimeSchedRpm.htm?Add=Add&Page=1') || '';
+        near('AccessCtrlTimeSchedRpm.htm', list, 'timeSched\\w*|time_sched\\w*|sched\\w*_param', 20, 300, 2000);
+        put('[form ' + add.length + ']', (add.match(/<(?:input|select|option)\b[^>]*>/gi) || []).join(' ').slice(0, 5000));
+        near('form script', (add.match(/<script\b[^>]*>[\s\S]*?<\/script>/gi) || []).join(' '), 'function \\w+|new Array', 0, 500, 5000);
+        return /<(?:input|select)\b[^>]*(?:time|day|sched)/i.test(add) ? yes('جدول مع قاعدة الحظر') : list ? no('ظهرت صفحة الجدول بلا خاناتها. أرسل تقرير الراوتر كاملاً.') : no('لم أستطع قراءة صفحة الوقت من الراوتر.');
+      }
+
+      if (/archer|\bc6\b|c80/i.test(d)) {
+        var text = Lab.c80('55|1,0,0');
+        if (!/^0+\s/.test(text)) return no('لم أستطع قراءة الرقابة الأبوية من الراوتر (' + text.slice(0, 5) + ').');
+        // The first profile is enough to see the fields.
+        tail.push('TIME now block 55: ' + text.split(/\r?\n/).filter(function (l) { return !/^\w+ [1-9]\d*( |$)/.test(l); }).map(function (l) { return /^(rName|cName|cMac|website)/.test(l) ? l.split(' ')[0] + ' *' : l; }).join(' | ').slice(0, 2500));
+        ['/js/su/frame1.js', '/js/su/frame2.js', '/js/app/url.js'].forEach(function (x) {
+          var a = { body: '' };
+          try { a = Lab.http('GET', 'http://' + env.host + x, { 'Referer': 'http://' + env.host + '/' }); } catch (e) { }
+          near(x, a.body, '\\w*[bB]ed[tT]ime\\w*', 200, 500, 5000);
+        });
+        return /BedTime/.test(text) ? yes('وقت النوم في الرقابة الأبوية') : none();
+      }
+
+      if (/tenda\s*ac19\b/i.test(d)) {
+        var m = TendaMaster(env), stop = m.login();
+        if (stop) return no(stop);
+        var main = m.file('/js/main.js'), pages = {}, code = '';
+        (main.match(/["'][\w.\/-]*parent[\w.\/-]*["']/gi) || []).concat(['"parental_control"', '"parent_control"']).forEach(function (x) { var w = x.slice(1, -1).replace(/^.*\//, '').replace(/\.(html|js)$/, ''); if (/^\w[\w-]{5,}$/.test(w) && !/^GetParent/.test(w)) pages[w] = 1; });
+        Object.keys(pages).slice(0, 8).forEach(function (x) {
+          if (code) return;
+          Lab.sleep(150);
+          try { var one = m.file('/js/' + x + '.js'); if (/goform\//.test(one)) { code = one; near(x + '.js', one, 'goform/\\w+|getSubmitData|[sS]tartTime|[eE]ndTime', 300, 900, 9000); } } catch (e) { }
+        });
+        near('main.js', main, '[pP]arent', 60, 200, 2000);
+        var kids = m.json('GetParentCtrlList');
+        state('GetParentCtrlList', kids);
+        state('GetSystemStatus time', { now: (m.json('GetSystemStatus') || {}).adv_sys_time });
+        return kids || code ? yes('الرقابة الأبوية') : no('لم أستطع قراءة صفحة الوقت من الراوتر.');
+      }
+
+      var old = OldTenda(env);
+      if (old) {
+        if (!old.enter()) return no(old.refused);
+        var file = '/js/parental-controls.js', page = '';
+        try { page = (/ac8\b/i.test(d) && TendaAc8(env).file(file)) || old.file(file); } catch (e) { Lab.log('TIME ' + file + ' ' + e.message); }
+        near('parental-controls.js', page, 'parentAccessCtrl|getSubmitData|[sS]tartTime|[eE]ndTime|goform/\\w+', 200, 900, 10000);
+        var now = old.json('/goform/getParentControl?modules=parentCtrlList,parentAccessCtrl');
+        state('getParentControl', now);
+        state('sysTime', old.read('sysTime'));
+        if (/time/i.test(JSON.stringify(now || {})) || /parentAccessCtrl[\s\S]*(?:start|end|time)/i.test(page)) return yes('الرقابة الأبوية');
+        return now || page ? no('وجدت الرقابة الأبوية، ولم أجد فيها وقتاً. أرسل تقرير الراوتر كاملاً.') : no('لم أستطع قراءة صفحة الوقت من الراوتر.');
+      }
+
+      // The RX2 Pro and its family: the names of the modules are in the scripts of its pages.
+      var base = 'http://' + env.host, files = {}, names = {}, found = 0, read = 0;
+      function get(path) { try { var a = Lab.http('GET', base + path, { 'Referer': base + '/' }); return Number(a.code) === 200 ? a.body || '' : ''; } catch (e) { return ''; } }
+      function scripts(body, folder) {
+        (body.match(/(?:src|href)=["']?[^"'> ]+\.js/g) || []).forEach(function (x) { var w = x.replace(/^\w+=["']?/, ''); if (!/^\w+:|^\/\//.test(w)) files[w.charAt(0) === '/' ? w : folder + w.replace(/^\.\//, '')] = 1; });
+      }
+      ['/', '/index.html', '/pc/index.html', '/phone/index.html'].forEach(function (x) { scripts(get(x), x.replace(/[^\/]*$/, '')); });
+      Object.keys(files).filter(function (x) { return !/vendor|b28n|jquery|echarts|crypto/i.test(x); }).slice(0, 40).forEach(function (x) {
+        var one = get(x);
+        if (one) read++;
+        (one.match(/\b(?:parent|family|timeLimit|netTime|accessTime)\w*\b/g) || []).forEach(function (w) { if (w.length > 7 && w.length < 30) names[w] = (names[w] || 0) + 1; });
+        if (/parent(?:al)?(?:Ctrl|Control)/i.test(one) && found < 3) found += near(x, one, '[pP]arent(?:al)?(?:Ctrl|Control)\\w*(?=["\':])|[sS]tartTime|[eE]ndTime', 150, 500, 4500) ? 1 : 0;
+      });
+      tail.push('TIME names ' + Object.keys(names).slice(0, 80).join(' ') + ' | files read ' + read);
+      var has = '';
+      Object.keys(names).filter(function (x) { return /^parent\w*(?:Ctrl|Control|List|Cfg|Rule|Access)\w*$/i.test(x); }).concat(['parentCtrl', 'parentControl', 'parentCtrlList', 'parentAccessCtrl']).filter(function (x, i, a) { return a.indexOf(x) === i; }).slice(0, 10).forEach(function (x) {
+        try { var a = Lab.tenda(x)[x]; if (a !== undefined && a !== null && a !== '') { has = has || x; state(x, a); } } catch (e) { tail.push('TIME ' + x + ': ' + String(e.message).slice(0, 80)); }
+      });
+      if (has) return yes('الرقابة الأبوية');
+      if (!read) return no('لم أستطع قراءة صفحات الراوتر.');
+      return found ? no('تذكر صفحاته الرقابة الأبوية، ولم أعرف بعد أين يحفظها. أرسل تقرير الراوتر كاملاً.') : none();
     }
   },
   {
