@@ -14,7 +14,7 @@
 //      decoRaw(path, payload, plain) (whole answer; only in newer builds), onu(path, body), http(method, url, headers, body), time(seconds), log, sleep, secret, md5,
 //      keep(name, value), kept(name) (remembered on the phone for this router; only in newer builds),
 //      sha256, aesEncrypt(key, iv, text), aesDecrypt(key, iv, base64), progress.
-var CODES_VERSION = '78';
+var CODES_VERSION = '79';
 // Raised together with Codes.BUILD when the screens change, so an older app says that it needs a new build.
 var LAB_BUILD = 12;
 
@@ -2135,6 +2135,20 @@ var CODES = [
       function get(path) { try { var a = Lab.http('GET', base + path, { 'Referer': base + '/' }); return Number(a.code) === 200 ? a.body || '' : ''; } catch (e) { return ''; } }
       function scripts(body, folder) {
         (body.match(/(?:src|href)=["']?[^"'> ]+\.js/g) || []).forEach(function (x) { var w = x.replace(/^\w+=["']?/, ''); if (!/^\w+:|^\/\//.test(w)) files[w.charAt(0) === '/' ? w : folder + w.replace(/^\.\//, '')] = 1; });
+      }
+      // Seen on an RX2 Pro (16.03.30.27): its page parent-controls.js keeps the rules in parentControlList. The first
+      // question after another sign-in can be answered with the sign-in page, so it is asked again.
+      var list = null, said = '';
+      for (var i = 0; i < 3 && !list; i++) {
+        if (i) Lab.sleep(1500);
+        try { list = Lab.tenda('parentControlList').parentControlList || null; if (!list) break; } catch (e) { said = String(e.message).slice(0, 80); Lab.log('TIME parentControlList try ' + (i + 1) + ': ' + said); }
+      }
+      if (list) {
+        var rule = get('/js/parent-controls.js');
+        near('parent-controls.js', rule, 'timeEn|urlEn|allowDateList|accessEn|operateType|parentControlList|ruleList|[sS]tartTime|[eE]ndTime|[dD]evList|[dD]eviceList|[mM]acList|[wW]eek|[lL]imit|maxlength|CONFIG_\\w+', 250, 600, 16000);
+        near('systemTime.js', get('/js/systemTime.js'), 'modules:|\\$postModule|\\$getData', 30, 200, 1000);
+        state('parentControlList', list);
+        return yes('وقت لكل جهاز');
       }
       ['/', '/index.html', '/pc/index.html', '/phone/index.html'].forEach(function (x) { scripts(get(x), x.replace(/[^\/]*$/, '')); });
       Object.keys(files).filter(function (x) { return !/vendor|b28n|jquery|echarts|crypto/i.test(x); }).slice(0, 40).forEach(function (x) {
