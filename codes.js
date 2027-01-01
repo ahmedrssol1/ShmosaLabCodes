@@ -21,7 +21,7 @@
 // The reply can carry rows: [{ title, text, button, want, confirm }], firmware, and address (the device's own on the internet side).
 // undo: the want that takes a change back. keep('backup:' + step, ...) makes «إرجاع» appear for that step; what is kept is encrypted.
 // A change that was sent must be read back before it is called done: a code is never run a second time by itself.
-var CODES_VERSION = '93';
+var CODES_VERSION = '94';
 // Raised together with Codes.BUILD when the screens change, so an older app says that it needs a new build.
 var LAB_BUILD = 15;
 
@@ -1058,6 +1058,21 @@ function HuaweiOnu(env) {
     });
     return out;
   };
+  // The page and every script of the device's own that it loads, as one text.
+  self.whole = function (path) {
+    var text = self.page(path), out = [text], seen = {};
+    (text.match(/<script\b[^>]*\bsrc\s*=\s*["'][^"']+["']/gi) || []).slice(0, 40).forEach(function (tag) {
+      var src = /\bsrc\s*=\s*["']([^"']+)["']/i.exec(tag)[1].replace(/[?#].*$/, '');
+      if (/^(?:https?:)?\/\//i.test(src) || /jquery|\/md5|\/util\.js$|safelogin|RndSecurity|ssmpdes|bbspdes/i.test(src)) return;
+      var parts = src[0] === '/' ? [] : path.split('/').slice(1, -1);
+      src.split('/').forEach(function (x) { if (x === '..') parts.pop(); else if (x && x !== '.') parts.push(x); });
+      var full = '/' + parts.join('/');
+      if (seen[full]) return;
+      seen[full] = 1;
+      try { out.push(self.page(full)); } catch (e) { }
+    });
+    return out.join('\n');
+  };
   self.send = function (path, fields, token) {
     var body = Object.keys(fields).map(function (k) { return encodeURIComponent(k) + '=' + encodeURIComponent(fields[k]); }).concat('x.X_HW_Token=' + encodeURIComponent(token)).join('&');
     var code;
@@ -1137,11 +1152,24 @@ function onuService(env) {
   function clear() { delete saved[id]; Lab.keep(KEY, Object.keys(saved).length ? JSON.stringify(saved) : null); }
   if (to === line.type) { clear(); return { ok: true, value: 'نوع الخدمة ' + to + ' كما كان، فلم يلزم تغيير.' }; }
   var page = onu.page('/html/bbsp/wan/wan.asp', true), bind = onu.binds(page).ServiceList;
+  // Some pages only draw the box from the line ("d.ServiceList") and write the name that is sent in a script.
+  // It is taken from there as it stands, and only when the scripts know a single one.
+  var whole = '';
   if (!/^y\.\w+$/.test(bind || '')) {
-    Lab.log('ONU wan fields ' + JSON.stringify(onu.binds(page)).slice(0, 1500));
+    whole = onu.whole('/html/bbsp/wan/wan.asp');
+    var found = {};
+    (whole.match(/["']y\.(?:X_HW_)?ServiceList["']/gi) || []).forEach(function (x) { found[x.slice(1, -1)] = 1; });
+    found = Object.keys(found);
+    Lab.log('ONU service names ' + found.join(' '));
+    bind = found.length === 1 ? found[0] : '';
+  }
+  if (!/^y\.\w+$/.test(bind || '')) {
+    Lab.log('ONU wan scripts ' + Object.keys(onu.pages).map(function (p) { return p + ' ' + onu.pages[p].length; }).join(' ; ').slice(0, 2500));
+    Lab.log('ONU wan orders ' + (whole.match(/[\w\/]+\.cgi\?[^;\n]{0,160}/g) || []).join(' || ').slice(0, 2000));
+    Lab.log('ONU wan service ' + (whole.match(/[^\n]{0,160}service_?list[^\n]{0,160}/gi) || []).filter(function (x) { return /addParameter|["'][a-z]\.|\.cgi|X_HW_/i.test(x); }).slice(0, 25).join(' || ').replace(/\s+/g, ' ').slice(0, 5000));
     return onuNo('لم أجد في صفحة الجهاز اسم خانة نوع الخدمة، فلم أرسل شيئاً. أرسل تقريره لأضيفه.');
   }
-  if (want !== 'restore' && (page + onu.page('/html/bbsp/common/wan_list_info.asp') + onu.page('/html/bbsp/common/wan_servicelist.js')).indexOf(to) < 0) return onuNo('هذا الجهاز لا يذكر النوع ' + to + ' في صفحاته، فلم أرسل شيئاً.');
+  if (want !== 'restore' && ((whole || page) + onu.page('/html/bbsp/common/wan_list_info.asp') + onu.page('/html/bbsp/common/wan_servicelist.js')).indexOf(to) < 0) return onuNo('هذا الجهاز لا يذكر النوع ' + to + ' في صفحاته، فلم أرسل شيئاً.');
   var token = onu.token(page);
   if (!token) return onuNo('لم أجد رمز الحفظ في صفحة الجهاز، فلم أرسل شيئاً.');
   // The first one kept is the original, and stays.
@@ -1191,23 +1219,30 @@ function onuServer(env) {
     return o.URL === undefined || o.EnableCWMP === undefined || o.PeriodicInformEnable === undefined || o.PeriodicInformInterval === undefined ? null : o;
   }
   function site(url) { return String(url || '').replace(/^([a-z]+:\/\/)(?:[^@\/]*@)?([^\/?#]+).*$/i, '$1$2'); }
-  var now = read(true);
+  var now = read(true), typed = (env.inputs || {}).oldPassword || '';
   if (!now) return onuNo('لم أجد إعداد TR-069 كما أعرفه في هذا الجهاز، ولم يتغير شيء.');
-  if (want === 'read') return { ok: true, value: now.URL ? 'السيرفر المسجّل: ' + site(now.URL) + '، كل ' + now.PeriodicInformInterval + ' ثانية' : 'لا يوجد سيرفر مسجّل' };
+  // The password as the page shows it, unless that is stars or its encrypted form.
+  function open(s) { return s.Password && !/^\*+$/.test(s.Password) && !/^[0-9a-f]{32,}$/i.test(s.Password) && s.Password[0] !== '$' ? s.Password : ''; }
   var kept = null, next;
   try { kept = JSON.parse(Lab.kept(KEY) || 'null'); } catch (e) { }
+  [typed, open(now), kept && kept.before.Password].forEach(function (x) { if (x) Lab.secret(x); });
+  // Whose setting the lab put its own in the place of, or what is there now when it is not the lab's.
+  var ours = !!kept && now.URL === kept.wrote, before = ours ? kept.before : now, pass = ours ? kept.before.Password || typed : open(now) || typed;
+  var hidden = !!before.URL && !!before.Username && !pass;
+  if (want === 'read') return { server: { url: before.URL || '', user: before.Username || '', hidden: !!before.URL && !!before.Username && !(ours ? kept.before.Password : open(now)), kept: ours },  ok: true, value: now.URL ? 'السيرفر المسجّل: ' + site(now.URL) + '، كل ' + now.PeriodicInformInterval + ' ثانية' : 'لا يوجد سيرفر مسجّل' };
   if (want === 'off') {
-    if (!kept || now.URL !== kept.wrote) return onuNo('هذا الجهاز غير مربوط من هذا الهاتف، فلم يتغير شيء.' + (now.URL ? ' السيرفر المسجّل: ' + site(now.URL) : ''));
-    next = kept.before;
+    if (!ours) return onuNo('هذا الجهاز غير مربوط من هذا الهاتف، فلم يتغير شيء.' + (now.URL ? ' السيرفر المسجّل: ' + site(now.URL) : ''));
+    next = {}; Object.keys(kept.before).forEach(function (k) { next[k] = kept.before[k]; });
+    if (before.URL && pass) next.Password = pass;
   } else {
     if (!/^https?:\/\/[^\s\/]+\S*$/i.test(to.url || '')) return onuNo('لم تكتب رابط السيرفر بعد، وهذا ليس عطلاً. اكتبه مرة واحدة في «السيرفر». لم يتغير شيء.');
     var line = onu.main(onu.lines());
     if (!line) return onuNo('لم أجد خط اشتراك واحداً داخل هذا الجهاز، فلم أغيّر شيئاً.');
-    if (!/TR069/.test(line.type)) return onuNo('خط المشترك نوعه ' + line.type + ' ولا يعمل عليه السيرفر. غيّر «نوع الخدمة» أولاً. لم يتغير شيء.' +
+    if (!/TR069/.test(line.type)) return onuNo('خط المشترك نوعه ' + line.type + ' ولا يعمل عليه السيرفر. ' + (env.build >= 16 ? 'اضغط «تحويل إلى TR069_INTERNET»' : 'غيّر «نوع الخدمة»') + ' أولاً. لم يتغير شيء.' +
       onu.company(onu.lines(), line).map(function (w) { return '\nخط الشركة: ' + onu.tell(w); }).join('') + '\nالسيرفر المسجّل الآن: ' + (now.URL ? site(now.URL) : 'لا يوجد'));
     if (now.URL && now.URL !== to.url && !(kept && kept.wrote === now.URL) && want !== 'replace') {
       var ask = onuNo('يوجد سيرفر آخر مسجّل في الجهاز: ' + site(now.URL) + '. لم يتغير شيء.');
-      ask.offer = { title: 'تبديل السيرفر', text: 'المسجّل الآن: ' + site(now.URL) + '\nقد يكون للشركة، وفي الجهاز سيرفر واحد فقط، فتتوقف إدارتها للأونيو بعد التبديل.\nالجديد: ' + site(to.url) + '\nيُحفظ القديم لـ«إلغاء الربط»، لكن باسورده لا يظهر فلا يمكن إرجاعه.', button: 'تبديل', want: 'replace' };
+      ask.offer = { title: 'تبديل السيرفر', text: 'المسجّل الآن: ' + site(now.URL) + '\nقد يكون للشركة، وفي الجهاز سيرفر واحد فقط، فتتوقف إدارتها للأونيو بعد التبديل.\nالجديد: ' + site(to.url) + '\n' + (hidden ? 'تنبيه: باسورد القديم مخفي ولم تكتبه. بعد التبديل يرجع الرابط واليوزر فقط، وقد لا يتصل الجهاز بالسيرفر القديم.' : 'يُحفظ القديم كاملاً، ويعود بضغطة واحدة.'), button: 'تبديل', want: 'replace' };
       return ask;
     }
     next = { EnableCWMP: '1', PeriodicInformEnable: '1', PeriodicInformInterval: '300', URL: to.url, Username: to.user || '' };
@@ -1217,6 +1252,7 @@ function onuServer(env) {
     if (String(now[k]) === String(next[k])) return;
     if (/^x\.\w+$/.test(binds[k] || '')) fields[binds[k]] = next[k]; else missing.push(k);
   });
+  if (to.password) Lab.secret(to.password);
   if (want !== 'off' && to.password) { if (/^x\.\w+$/.test(binds.Password || '')) fields[binds.Password] = to.password; else missing.push('Password'); }
   if (missing.length) { Lab.log('ONU tr069 fields ' + JSON.stringify(binds)); return onuNo('لم أجد في صفحة الجهاز خانة: ' + missing.join('، ') + '. لم أرسل شيئاً. أرسل تقريره لأضيفها.'); }
   // The page itself sends the address every time.
@@ -1226,11 +1262,12 @@ function onuServer(env) {
   if (want !== 'off') {
     // A second press must not take the lab's own setting for the one before it.
     if (!kept || (now.URL !== kept.wrote && now.URL !== to.url)) { kept = { before: {} }; ['EnableCWMP', 'PeriodicInformEnable', 'PeriodicInformInterval', 'URL', 'Username'].forEach(function (k) { if (now[k] !== undefined) kept.before[k] = now[k]; }); }
+    if (kept.before.URL && !kept.before.Password && pass) kept.before.Password = pass;
     kept.wrote = to.url;
     Lab.keep(KEY, JSON.stringify(kept));
   }
   var code = 'لم يلزم إرسال', wrong;
-  function differs(s) { return Object.keys(next).filter(function (k) { return s[k] !== undefined && String(s[k]) !== String(next[k]); }); }
+  function differs(s) { return Object.keys(next).filter(function (k) { return k !== 'Password' && s[k] !== undefined && String(s[k]) !== String(next[k]); }); }
   if (Object.keys(fields).length) {
     Lab.progress(want === 'off' ? 'يلغي الربط بالسيرفر' : 'يربط الجهاز بالسيرفر');
     code = onu.send('/html/ssmp/tr069/set.cgi?x=InternetGatewayDevice.ManagementServer&RequestFile=html/ssmp/tr069/tr069.asp', fields, token);
@@ -1242,7 +1279,7 @@ function onuServer(env) {
   }
   wrong = differs(now);
   if (wrong.length) return onuNo('لم يقبل الجهاز الإعداد كاملاً (' + code + '). الخانات المختلفة: ' + wrong.join('، ') + '. المسجّل الآن: ' + (site(now.URL) || 'لا يوجد سيرفر'));
-  if (want === 'off') { Lab.keep(KEY, null); return { ok: true, value: 'أُلغي الربط، وعاد الإعداد القديم' + (now.URL ? ': ' + site(now.URL) + '. باسورد السيرفر القديم لا يظهر، فلم يرجع.' : ': بلا سيرفر.') + ' قرأت ذلك من الجهاز.' }; }
+  if (want === 'off') { Lab.keep(KEY, null); return { ok: true, value: 'أُلغي الربط، وعاد الإعداد القديم' + (now.URL ? ': ' + site(now.URL) + (next.Password ? '، مع اليوزر والباسورد. لا يعرض الجهاز الباسورد، فالتأكد الأخير أن يظهر في السيرفر القديم.' : before.Username ? ' مع اليوزر. الباسورد القديم غير معروف، فلم يرجع.' : '.') : ': بلا سيرفر.') + ' قرأت ذلك من الجهاز.' }; }
   return { ok: true, value: 'محفوظ، بانتظار السيرفر. الرابط ' + site(now.URL) + '، كل 5 دقائق. قرأت ذلك من الجهاز.' + (to.password ? '\nلا يعرض الجهاز الباسورد، فلم أتأكد منه.' : '') + '\nلا يُعد الربط ناجحاً حتى يظهر الجهاز في السيرفر.' };
 }
 
@@ -1320,18 +1357,14 @@ function onuAddress(env) {
   try { info = (/\bV\d{1,3}R\d{1,3}C\d{1,3}\w*/.exec(onu.page('/html/ssmp/deviceinfo/deviceinfo.asp').replace(/\\x2e/gi, '.')) || [])[0] || ''; } catch (e) { }
   if (!line) { var r = onuNo('لم أجد خط اشتراك واحداً داخل هذا الجهاز.'); r.firmware = info; return r; }
   var ip = line.ip, kind = !line.up || !ip || /^(0\.|169\.254\.)/.test(ip) ? '' : /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(ip) ? 'خاص من الشركة (CGNAT): لا يُفتح من الإنترنت' : /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(ip) ? 'خاص: لا يُفتح من الإنترنت' : 'عام';
-  // Who the line comes from, where the device itself tells it: after the "@" of the subscription's name, in the
-  // address of the company's server, or the name of the machine that answers the sign-in. From build 16 on the lab
-  // asks outside first and falls back to this.
-  var isp = (/@([a-z0-9][a-z0-9.\-]{1,40})$/i.exec(line.fields.Username || '') || [])[1] || '', from = isp ? 'من اليوزر' : '';
-  if (!isp) {
-    try { onu.calls(onu.page('/html/ssmp/tr069/tr069.asp')).forEach(function (c) { c.args.forEach(function (a) { var h = /^https?:\/\/(?:[^@\/]*@)?([a-z0-9.\-]+)/i.exec(a); if (!isp && h && /[a-z]/i.test(h[1]) && h[1].indexOf('.') > 0) { isp = h[1]; from = 'من رابط السيرفر'; } }); }); } catch (e) { }
-  }
-  if (!isp) Object.keys(line.fields).forEach(function (k) { if (!isp && /AC_?Name$/i.test(k) && /[a-z]{2}/i.test(line.fields[k])) { isp = line.fields[k].slice(0, 40); from = 'اسم جهاز الشركة'; } });
+  // The machine at the company that answers the sign-in. That is not the company's name, which the lab from build 16
+  // on asks outside for, so it is never called that.
+  var ac = '';
+  Object.keys(line.fields).forEach(function (k) { if (!ac && /AC_?Name$/i.test(k) && /[a-z]{2}/i.test(line.fields[k])) ac = line.fields[k].slice(0, 40); });
   var model = (/\bproductName\s*=\s*['"]([\w\-]{3,20})['"]/i.exec(onu.page('/html/bbsp/common/wan_list_info.asp')) || [])[1] || '';
-  var more = (env.build >= 16 ? '' : '\nشركة الإنترنت: ' + (isp ? isp + ' (' + from + ')' : 'غير مكتوبة في الجهاز')) + onu.company(lines, line).map(function (w) { return '\nخط الشركة: ' + onu.tell(w); }).join('') + (model ? '\nالموديل المكتوب في الجهاز: ' + model : '');
-  if (!kind) return { ok: false, text: 'الخط غير متصل، أو بلا عنوان.' + more, firmware: info, provider: isp ? isp + ' (' + from + ')' : '' };
-  return { ok: true, value: 'الخط متصل. عنوان ' + kind + '. نوع الخدمة ' + line.type + '.' + more, address: ip, firmware: info, provider: isp ? isp + ' (' + from + ')' : '' };
+  var more = (ac ? '\nجهاز الشركة: ' + ac : '') + onu.company(lines, line).map(function (w) { return '\nخط الشركة: ' + onu.tell(w); }).join('') + (model ? '\nالموديل المكتوب في الجهاز: ' + model : '');
+  if (!kind) return { ok: false, text: 'الخط غير متصل، أو بلا عنوان.' + more, firmware: info };
+  return { ok: true, value: 'الخط متصل. عنوان ' + kind + '. نوع الخدمة ' + line.type + '.' + more, address: ip, firmware: info };
 }
 
 // Restarts a Huawei ONU or ONT by the order that its own pages carry. Only the order named ResetBoard is ever sent:
