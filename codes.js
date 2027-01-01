@@ -15,7 +15,7 @@
 //      decoRaw(path, payload, plain) (whole answer; only in newer builds), onu(path, body), http(method, url, headers, body), time(seconds), log, sleep, secret, md5,
 //      keep(name, value), kept(name) (remembered on the phone for this router; only in newer builds),
 //      sha256, aesEncrypt(key, iv, text), aesDecrypt(key, iv, base64), progress.
-var CODES_VERSION = '82';
+var CODES_VERSION = '83';
 // Raised together with Codes.BUILD when the screens change, so an older app says that it needs a new build.
 var LAB_BUILD = 13;
 
@@ -2347,21 +2347,90 @@ var CODES = [
       Lab.log('ARCHER TIME before ' + shape(t));
       if (!/^[01]$/.test(t.on) || BED.some(function (k) { return !/^\d+$/.test(t.f[k + ' 0'] || ''); })) return no('لم أجد «وقت النوم» كما أعرفه في هذا الراوتر.' + KEPT);
 
-      // The router goes by its own clock. Which block holds it is taken from the names in its own script.
-      var time = null, phone = new Date(), mobile = phone.getHours() * 60 + phone.getMinutes(), m, re = /\b(\w*(?:TIME|CLOCK|DATE)\w*)_DATA_ID=(\d+)/g, script = get('/js/su/frame2.js'), clocks = [];
-      while ((m = re.exec(script))) if (!/TIMEOUT|UPTIME|UPDATE|RUNTIME|REBOOT|SCHEDULE|WIFI|WLAN/.test(m[1])) clocks.push([m[1], m[2]]);
-      clocks.sort(function (a, b) { return (/SYS/.test(b[0]) ? 1 : 0) - (/SYS/.test(a[0]) ? 1 : 0); });
-      clocks.slice(0, 4).forEach(function (c) {
-        if (time !== null) return;
+      // The router goes by its own clock. Which blocks hold it and its time zone is taken from the names in its own script
+      // (on an Archer C6: SNTPC_TIME 29, with year to second).
+      var script = get('/js/su/frame2.js'), blocks = [], m, re = /\b(\w*(?:TIME|CLOCK|DATE|NTP|ZONE)\w*)_DATA_ID=(\d+)/g, source = '', SKIP_IDS = /TIMEOUT|UPTIME|UPDATE|RUNTIME|REBOOT|SCHEDULE|WIFI|WLAN/;
+      while ((m = re.exec(script))) if (!SKIP_IDS.test(m[1])) blocks.push([m[1], m[2]]);
+      blocks.sort(function (x, y) { return (/SYS|NTP/.test(y[0]) ? 1 : 0) - (/SYS|NTP/.test(x[0]) ? 1 : 0); });
+      blocks = blocks.slice(0, 6);
+      function hourIn(text) {
+        var h = /^hours? (?:0 )?(\d{1,2})\s*$/im.exec(text), n = /^min(?:ute)?s? (?:0 )?(\d{1,2})\s*$/im.exec(text), both = /^\w*time\w* .*?\b(\d{1,2}):(\d{2}):\d{2}/im.exec(text);
+        return h && n ? Number(h[1]) * 60 + Number(n[1]) : both ? Number(both[1]) * 60 + Number(both[2]) : null;
+      }
+      function phoneNow() { var d = new Date(); return d.getHours() * 60 + d.getMinutes(); }
+      // How far the phone is ahead of the router, in minutes, from -719 to 720.
+      function ahead(t) { var d = (phoneNow() - t + 1440) % 1440; return d > 720 ? d - 1440 : d; }
+      var time = null, zones = [];
+      blocks.forEach(function (c) {
         try {
-          var text = Lab.c80(c[1] + '|1,0,0'), h = /^hours? (?:0 )?(\d{1,2})\s*$/im.exec(text), n = /^min(?:ute)?s? (?:0 )?(\d{1,2})\s*$/im.exec(text), both = /^\w*time\w* .*?\b(\d{1,2}):(\d{2}):\d{2}/im.exec(text);
-          if (h && n) time = Number(h[1]) * 60 + Number(n[1]); else if (both) time = Number(both[1]) * 60 + Number(both[2]);
-          Lab.log('ARCHER TIME clock ' + c.join(' ') + ': ' + text.replace(/\s*\r?\n/g, ' | ').slice(0, 400));
+          var text = Lab.c80(c[1] + '|1,0,0'), t0 = hourIn(text), z = /^(\w*zone\w*) (.+?)\s*$/im.exec(text);
+          if (time === null && t0 !== null) { time = t0; source = c[1]; }
+          if (z) zones.push({ block: c[1] + '|1,0,0', field: z[1], value: z[2], text: text });
+          Lab.log('ARCHER TIME clock ' + c.join(' ') + ': ' + text.replace(/\s*\r?\n/g, ' | ').slice(0, 700));
         } catch (e) { }
       });
-      Lab.log('ARCHER TIME router clock ' + (time === null ? 'unknown' : clock(time)) + ', phone ' + clock(mobile) + ', names ' + clocks.map(function (c) { return c[0]; }).join(' ').slice(0, 300));
-      var gap = time === null ? 0 : Math.min((time - mobile + 1440) % 1440, (mobile - time + 1440) % 1440);
-      var note = time === null ? '\nلم أقرأ ساعة الراوتر، فتأكد من صفحته أنها صحيحة، لأنه يعمل بها.' : gap > 3 ? '\nتنبيه: ساعة الراوتر ' + clock(time) + ' وساعة هاتفك ' + clock(mobile) + '. الراوتر يعمل بساعته هو، فصحّحها من صفحته.' : '';
+      var at0 = script.search(/\bSNTPC?\w*_\d_\d_\d\s*=/);
+      if (at0 >= 0) Lab.log('ARCHER TIME shape ' + script.slice(at0, at0 + 900));
+      Lab.log('ARCHER TIME router clock ' + (time === null ? 'unknown' : clock(time)) + ', phone ' + clock(phoneNow()) + ', zone ' + zones.map(function (z) { return z.block + ' ' + z.field + '=' + z.value; }).join(' ; ') + ', names ' + blocks.map(function (c) { return c[0]; }).join(' '));
+      var mobile = phoneNow(), note = '';
+      function late() { return time !== null && Math.abs(ahead(time)) > 3; }
+      function remark() { return time === null ? '\nلم أقرأ ساعة الراوتر، فتأكد من صفحته أنها صحيحة، لأنه يعمل بها.' : late() ? '\nتنبيه: ساعة الراوتر ' + clock(time) + ' وساعة هاتفك ' + clock(phoneNow()) + '. الراوتر يعمل بساعته هو، فصحّحها من صفحته.' : ''; }
+
+      // The router's clock comes from the internet, so a difference of whole or half hours is its time zone. It is changed only
+      // when the way the zone is written is certain: an offset in words (GMT+03:00), a number that already equals the offset,
+      // or the list of zones in the router's own scripts, in which the present value must stand for the present offset.
+      function fixClock() {
+        var off = ahead(time), step = Math.round(off / 30) * 30, wanted = -new Date().getTimezoneOffset(), present = wanted - step;
+        if (!step || Math.abs(off - step) > 3) { Lab.log('ARCHER TIME zone: the difference is not a time zone'); return ''; }
+        if (present < -720) present += 1440; else if (present > 840) present -= 1440;
+        function sign(min, sep) { var q = Math.abs(min); return (min < 0 ? '-' : '+') + two(Math.floor(q / 60)) + sep + two(q % 60); }
+        function offsetOf(x) { var g = /(?:GMT|UTC)?\s*([+-])(\d{1,2})(?::?(\d{2}))?/i.exec(x); return g ? (g[1] === '-' ? -1 : 1) * (Number(g[2]) * 60 + Number(g[3] || 0)) : /\b(?:GMT|UTC)\b/i.test(x) ? 0 : null; }
+        var next = null, z = zones[0], how = '';
+        if (zones.length === 1) {
+          var words = /^((?:GMT|UTC)?)([+-])(\d{2})(:?)(\d{2})$/i.exec(z.value);
+          if (words && offsetOf(z.value) === present) { next = words[1] + sign(wanted, words[4]); how = 'words'; }
+          else if (/^-?\d+$/.test(z.value) && Number(z.value) !== 0 && Number(z.value) === present) { next = String(wanted); how = 'minutes'; }
+        }
+        if (next === null) {
+          var seen = {}, todo = [], list = {}, pages = '';
+          ['/', '/js/su/frame1.js', '/js/su/frame2.js', '/js/app/url.js'].forEach(function (x) {
+            (get(x).match(/["'][\w.\/-]*(?:time|sntp|system|modules\/|\.js)[\w.\/-]*["']/gi) || []).forEach(function (w) { w = w.slice(1, -1); if (!seen[w]) { seen[w] = 1; todo.push(w); } });
+          });
+          Lab.log('ARCHER TIME zone paths ' + todo.join(' ').slice(0, 2000));
+          todo = todo.filter(function (w) { return /time|sntp|const|config/i.test(w); }).slice(0, 8);
+          [script].concat(todo.map(function (w) { var q = (w[0] === '/' ? '' : '/') + w; return get(q) || get(q + '.js') || get('/js' + q + '.js'); })).forEach(function (code, i) {
+            (code.match(/\{[^{}]{0,300}\}/g) || []).forEach(function (o) {
+              var v = /\bvalue["']?\s*:\s*["']?(-?[\w.+:]+)["']?/.exec(o), o1 = v && offsetOf(o.replace(v[0], ''));
+              if (v && /GMT|UTC/i.test(o) && o1 !== null) list[v[1]] = { offset: o1, text: o };
+            });
+            var k = code.search(/Baghdad|GMT\s*\+0?3|time_?zone/i);
+            if (k >= 0) pages += ' [' + (i ? todo[i - 1] : 'frame2') + '] ' + code.slice(Math.max(0, k - 500), k + 1500);
+          });
+          Lab.log('ARCHER TIME zone list ' + Object.keys(list).length + readable(pages).slice(0, 5000));
+          if (zones.length === 1 && list[z.value] && list[z.value].offset === present) {
+            var fit = Object.keys(list).filter(function (v) { return list[v].offset === wanted; });
+            next = fit.filter(function (v) { return /Baghdad/i.test(list[v].text); })[0] || fit[0] || null;
+            how = 'list';
+          }
+        }
+        if (next === null) return 'unknown';
+        function zone() { var x = new RegExp('^' + z.field + ' (.+?)\\s*$', 'm').exec(Lab.c80(z.block)); return x ? x[1] : ''; }
+        function write(v) { try { return Lab.c80('id ' + z.block + '\r\n' + z.field + ' ' + v, 'code=1&asyn=0').trim().slice(0, 5); } catch (e) { return String(e.message).slice(0, 60); } }
+        Lab.progress('يصحح ساعة الراوتر');
+        var was = time, answer = write(next), i;
+        for (i = 0; i < 6; i++) {
+          Lab.sleep(2000);
+          try { var t1 = hourIn(Lab.c80(source + '|1,0,0')); if (t1 !== null) time = t1; } catch (e) { }
+          if (!late()) break;
+        }
+        Lab.log('ARCHER TIME zone ' + how + ' ' + z.value + ' -> ' + next + ': ' + answer + ', clock ' + clock(time));
+        if (!late() && zone() === next) { note = '\nصحّحت ساعة الراوتر من ' + clock(was) + ' إلى ' + clock(time) + '، وقرأت ذلك منه.'; return 'done'; }
+        // Not what was expected: the old zone goes back.
+        Lab.log('ARCHER TIME zone back: ' + write(z.value));
+        Lab.sleep(2000);
+        try { var t2 = hourIn(Lab.c80(source + '|1,0,0')); if (t2 !== null) time = t2; } catch (e) { }
+        return zone() === z.value ? 'refused' : 'unsure';
+      }
       function label(d) { return plain(d.name) || d.mac; }
 
       if (want === 'read') {
@@ -2369,11 +2438,11 @@ var CODES = [
         var list = [0, 1, 2, 3].filter(function (p) { return OURS.test(name(t, p)) && members(t, p).length; });
         var others = [0, 1, 2, 3].filter(function (p) { return name(t, p) && !/^Shmosa(T\d{8})?$/.test(name(t, p)); }).length;
         return { ok: true, value: (list.length ? list.map(function (p) { return members(t, p).map(label).join('، ') + ': الإنترنت ' + hours(t, p) + (works(t, p) ? '' : ' (متوقف)'); }).join('\n') : 'لا يوجد وقت محدد لأي جهاز.') +
-          (others ? '\nقواعد أخرى أضفتها من صفحة الراوتر: ' + others : '') + (time === null ? '' : '\nساعة الراوتر: ' + clock(time)) + note };
+          (others ? '\nقواعد أخرى أضفتها من صفحة الراوتر: ' + others : '') + (time === null ? '' : '\nساعة الراوتر: ' + clock(time)) + remark() };
       }
       var mac = norm(env.mac);
       if (!/^([0-9A-F]{2}:){5}[0-9A-F]{2}$/.test(mac)) return no('اختر جهازاً أولاً.' + KEPT);
-      var at = profileOf(t, mac), old = at !== undefined && OURS.test(name(t, at)) ? { hours: hours(t, at), device: t.devices.filter(function (d) { return d.mac === mac; })[0] } : null;
+      var at = profileOf(t, mac), old = at !== undefined && OURS.test(name(t, at)) ? { hours: hours(t, at), begin: Number(t.f['workdayBedTimeBegin ' + at]), end: Number(t.f['workdayBedTimeEnd ' + at]), device: t.devices.filter(function (d) { return d.mac === mac; })[0] } : null;
       if (want === 'off' && !old) return { ok: true, value: 'لا يوجد وقت أضافه المختبر لهذا الجهاز.' + KEPT };
       if (at !== undefined && !old) return no((name(t, at) === 'Shmosa' ? 'هذا الجهاز محظور الآن. ألغِ حظره أولاً، ثم حدّد الوقت.' : 'هذا الجهاز داخل قاعدة أضفتها من صفحة الراوتر، فلن أغيّرها.') + KEPT);
       if (want !== 'off' && t.on === '0' && [0, 1, 2, 3].some(function (p) { return name(t, p) && !OURS.test(name(t, p)) && members(t, p).length; })) return no('الرقابة الأبوية مطفأة في الراوتر وفيها قواعد محفوظة، وتشغيلها يشغّل تلك القواعد أيضاً. راجعها من صفحة الراوتر أولاً.' + KEPT);
@@ -2382,6 +2451,15 @@ var CODES = [
       t.devices = t.devices.filter(function (d) { return d.mac !== mac; });
       if (want !== 'off') {
         from = hourOf(env.from); to = hourOf(env.to);
+        if (want === 'save' && (!/^([01]\d|2[0-3]):[0-5]\d$/.test(from) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(to) || from === to)) return no('اكتب الوقت هكذا: من 08:00 إلى 23:00.' + KEPT);
+        if (late()) {
+          var fixed = fixClock();
+          // With a wrong clock the hours would be wrong every day; a trial goes by the router's clock and is not.
+          if (late() && want === 'save') return no('ساعة الراوتر ' + clock(time) + ' وساعة هاتفك ' + clock(phoneNow()) + '، فسيعمل الوقت في ساعات خاطئة. لم أحفظ الوقت.' +
+            (fixed === 'unsure' ? ' حاولت تصحيحها ولم أتأكد من رجوع المنطقة القديمة. افتح إعدادات الوقت في صفحة الراوتر وراجعها.' : ' اختر منطقتك الزمنية (بغداد GMT+03:00) من إعدادات الوقت في صفحة الراوتر، أو أرسل تقرير هذه المحاولة لأضيف التصحيح.'));
+          mobile = phoneNow();
+        }
+        if (!note) note = remark();
         if (want === 'try') {
           // Cut off since a minute ago; the router gives it back in three minutes by itself.
           var base = time === null ? mobile : time;
@@ -2431,7 +2509,11 @@ var CODES = [
       if (!now) return no('أُرسل الأمر (' + said + ')، ولم أستطع القراءة بعده. اضغط «قراءة» بعد دقيقة.');
       if (!done(now)) { look(); return no('لم يؤكد الراوتر ' + (want === 'off' ? 'إلغاء الوقت' : 'حفظ الوقت') + ' (' + said + '). أرسل تقرير هذه المحاولة.'); }
       if (now.devices.filter(function (d) { return d.mac !== mac; }).length !== rest) note += '\nتنبيه: تغيّر عدد الأجهزة في القواعد الأخرى. راجعها من صفحة الراوتر.';
-      if (want === 'off') return { ok: true, value: 'أُلغي الوقت عن ' + label(old.device) + '، وقرأت ذلك من الراوتر.' + note };
+      if (want === 'off') {
+        // A trial cuts for four minutes; taken back before its end, it has not shown that the router gives the internet back.
+        var now1 = time === null ? mobile : time, trial = (old.end - old.begin + 1440) % 1440 === 4, early = trial && (now1 - old.begin + 1440) % 1440 < 4;
+        return { ok: true, value: 'أُلغي الوقت عن ' + label(old.device) + '، وقرأت ذلك من الراوتر.' + (early ? '\nألغيت التجربة قبل نهايتها (كانت تنتهي الساعة ' + clock(old.end) + ' بساعة الراوتر)، فلا نعرف هل يعود الإنترنت وحده. أعدها وانتظر حتى يعود، ثم اضغط «إلغاء الوقت».' : '') };
+      }
       if (want === 'try') return { ok: true, value: 'بدأت التجربة على ' + label(device) + '. يجب أن ينقطع عنه الإنترنت الآن، ويعود وحده الساعة ' + from + (time === null ? '' : ' بساعة الراوتر') + '. يمكنك إغلاق التطبيق أو إطفاء واي فاي هاتفك.\nبعد أن يعود، اضغط «إلغاء الوقت»، وإلا ينقطع هذه الدقائق كل يوم.' + (old ? '\nالوقت الذي كان محفوظاً له: ' + old.hours + '. احفظه من جديد بعد التجربة.' : '') + note };
       return { ok: true, value: 'حُفظ الوقت في الراوتر: إنترنت ' + label(device) + ' يعمل من ' + from + ' إلى ' + to + ' كل يوم، وينقطع خارجه. قرأت ذلك من الراوتر.' + note };
     }
