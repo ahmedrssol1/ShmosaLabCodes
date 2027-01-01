@@ -12,7 +12,7 @@
 //      decoRaw(path, payload, plain) (whole answer; only in newer builds), onu(path, body), http(method, url, headers, body), time(seconds), log, sleep, secret, md5,
 //      keep(name, value), kept(name) (remembered on the phone for this router; only in newer builds),
 //      sha256, aesEncrypt(key, iv, text), aesDecrypt(key, iv, base64), progress.
-var CODES_VERSION = '69';
+var CODES_VERSION = '70';
 // Raised together with Codes.BUILD when the screens change, so an older app says that it needs a new build.
 var LAB_BUILD = 11;
 
@@ -1616,7 +1616,11 @@ var CODES = [
     run: function (env) {
       var KEPT = ' لم يتغير شيء.', want = env.want;
       function no(text) { return { ok: false, text: text }; }
-      function kept(name) { try { return JSON.parse(Lab.kept(name) || 'null'); } catch (e) { return null; } }
+      // Kept under the router's own address. Builds before that kept it under the name that the user gave the router.
+      var own = '';
+      function one(name) { try { return JSON.parse(Lab.kept(name) || 'null'); } catch (e) { return null; } }
+      function kept(name) { return (own && one(own + name)) || one(name); }
+      function keep(name, value) { if (own) Lab.keep(own + name, value ? JSON.stringify(value) : null); Lab.keep(name, value ? JSON.stringify(value) : null); }
       function sign(ssid, key) { return Lab.sha256(ssid + '\n' + key); }
       if (env.ssid === undefined) return no('هذا الزر يحتاج نسخة المختبر الجديدة، ففيها خانتا الاسم والرمز.' + KEPT);
       if (!/^(change|verify|restore)$/.test(want || '')) return no('افتح «تغيير اسم الشبكة ورمزها» واكتب الاسم والرمز.' + KEPT);
@@ -1630,16 +1634,20 @@ var CODES = [
         if (o.wifiPwd.length >= 8) Lab.secret(o.wifiPwd);
         return o;
       }
-      var now = read(), last = kept('wifi-new'), before = kept('wifi-old');
+      var now = read(), id = String((old.read('systemInfo').systemInfo || {}).statusWanMAC || '').toUpperCase().replace(/[^0-9A-F]/g, '');
+      if (id.length === 12) own = 'mac:' + id + '|';
+      var last = kept('wifi-new'), before = kept('wifi-old');
       if (!now) return no('لم أستطع قراءة إعداد الواي فاي من الراوتر.' + KEPT);
       if (want === 'verify') {
-        if (!last) return no('لا يوجد تغيير محفوظ لهذا الراوتر لأؤكده. اسم الشبكة الآن: ' + now.wifiSSID);
-        if (sign(now.wifiSSID, now.wifiPwd) === last.sign) return { ok: true, value: 'تأكد التغيير: قرأت من الراوتر الاسم الجديد «' + now.wifiSSID + '» والرمز الجديد.' };
+        // Nothing kept: what is still written in the two fields is compared instead.
+        if (!last && env.ssid && env.key) last = { ssid: String(env.ssid), sign: sign(String(env.ssid), String(env.key)) };
+        if (!last) return no('لا يوجد تغيير محفوظ لهذا الراوتر. اكتب الاسم والرمز في الخانتين ثم اضغط «تأكيد التغيير». اسم الشبكة الآن: ' + now.wifiSSID);
+        if (sign(now.wifiSSID, now.wifiPwd) === last.sign) return { ok: true, value: 'تأكد التغيير: قرأت من الراوتر الاسم «' + now.wifiSSID + '»، والرمز مطابق للمطلوب.' };
         return no('لم يُحفظ التغيير كما أُرسل. اسم الشبكة في الراوتر الآن: ' + now.wifiSSID + (now.wifiSSID === last.ssid ? '، والرمز مختلف عن المرسل.' : '.'));
       }
       var ssid = String(env.ssid), key = String(env.key || '');
       if (want === 'restore') {
-        if (!before) return no('لا يوجد اسم ورمز قديمان محفوظان لهذا الراوتر.' + KEPT);
+        if (!before) return no('لا يوجد اسم ورمز قديمان محفوظان لهذا الراوتر. اكتب القديمين في الخانتين واضغط «تغيير».' + KEPT);
         ssid = before.ssid;
         key = before.key;
         Lab.secret(key);
@@ -1650,9 +1658,9 @@ var CODES = [
       if (now.wifiEn !== 'true') return no('الواي فاي مطفأ في الراوتر.' + KEPT);
       if (now.wifiSSID === ssid && now.wifiPwd === key) return { ok: true, value: 'هذا هو الاسم والرمز الموجودان الآن.' + KEPT };
       // Written before the order, in case the phone is cut off: the way back, and what to look for afterwards.
-      if (now.wifiPwd.length >= 8) Lab.keep('wifi-old', JSON.stringify({ ssid: now.wifiSSID, key: now.wifiPwd }));
-      Lab.keep('wifi-new', JSON.stringify({ ssid: ssid, sign: sign(ssid, key) }));
-      function back() { Lab.keep('wifi-new', last ? JSON.stringify(last) : null); Lab.keep('wifi-old', before ? JSON.stringify(before) : null); }
+      if (now.wifiPwd.length >= 8) keep('wifi-old', { ssid: now.wifiSSID, key: now.wifiPwd });
+      keep('wifi-new', { ssid: ssid, sign: sign(ssid, key) });
+      function back() { keep('wifi-new', last); keep('wifi-old', before); }
       Lab.progress('يرسل الاسم والرمز');
       var a = null, lost = '';
       // Sent once and never repeated.
