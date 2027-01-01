@@ -15,9 +15,9 @@
 //      decoRaw(path, payload, plain) (whole answer; only in newer builds), onu(path, body), http(method, url, headers, body), time(seconds), log, sleep, secret, md5,
 //      keep(name, value), kept(name) (remembered on the phone for this router; only in newer builds),
 //      sha256, aesEncrypt(key, iv, text), aesDecrypt(key, iv, base64), progress.
-var CODES_VERSION = '84';
+var CODES_VERSION = '85';
 // Raised together with Codes.BUILD when the screens change, so an older app says that it needs a new build.
-var LAB_BUILD = 13;
+var LAB_BUILD = 14;
 
 // Remote management of the Archer C80 family, as its own administration page saves it: the block RMTHOST
 // with rule 0 (off), 1 (everyone) or 2 (one address), addr, port, enableHttps and httpsPort. The block's
