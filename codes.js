@@ -14,7 +14,7 @@
 //      decoRaw(path, payload, plain) (whole answer; only in newer builds), onu(path, body), http(method, url, headers, body), time(seconds), log, sleep, secret, md5,
 //      keep(name, value), kept(name) (remembered on the phone for this router; only in newer builds),
 //      sha256, aesEncrypt(key, iv, text), aesDecrypt(key, iv, base64), progress.
-var CODES_VERSION = '75';
+var CODES_VERSION = '76';
 // Raised together with Codes.BUILD when the screens change, so an older app says that it needs a new build.
 var LAB_BUILD = 12;
 
@@ -330,9 +330,9 @@ function TpCgi(env) {
     return a.code === 200 && m ? Number(m[1]) : a.code + ' ' + String(a.body || '').replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 60);
   };
   // act: 1 get, 5 list, 6 list below a parent. Reads only; a name the router does not know gives null.
-  self.ask = function (act, object, fields, parent) {
+  self.ask = function (act, object, fields, parent, at) {
     var a = Lab.http('POST', base + '/cgi?' + act, { 'Referer': base + '/', 'Origin': base, 'Cookie': cookie, 'Content-Type': 'text/plain' },
-      '[' + (id(object) || object) + '#' + NONE + '#' + (parent || NONE) + ']0,' + fields.length + '\r\n' + fields.join('\r\n') + '\r\n');
+      '[' + (id(object) || object) + '#' + (at || NONE) + '#' + (parent || NONE) + ']0,' + fields.length + '\r\n' + fields.join('\r\n') + '\r\n');
     var rows = [], error = null, one = null;
     String(a.body || '').split(/\r?\n/).forEach(function (l) {
       var m = /^\[([^\]]*)\](-?\d*)/.exec(l), n = l.indexOf('=');
@@ -1898,6 +1898,93 @@ var CODES = [
         if (seen && sign(pair(seen)) === sign(to)) return { ok: true, value: 'تغيّر الاسم إلى ' + names(to) + ' مع الرمز المطلوب، وقرأت ذلك من الراوتر بعد الحفظ.' };
       }
       var then = ' اتصل الآن بشبكة ' + names(to) + ' بالرمز ' + (want === 'restore' ? 'القديم' : 'الجديد') + '، ثم اضغط «تأكيد التغيير».';
+      if (lost) return no('أُرسل، بانتظار التأكيد: انقطع الواي فاي قبل وصول الرد، وهذا طبيعي.' + then + ' إذا لم تظهر الشبكة، فابحث عن الاسم السابق.');
+      if (!out) return no('قبل الراوتر الأمر، لكن الاسم والرمز لم يتغيرا بعد عند القراءة. انتظر دقيقة ثم اضغط «تأكيد التغيير».');
+      return { ok: true, value: 'قبل الراوتر التغيير، وانقطع الواي فاي كما هو متوقع.' + then };
+    }
+  },
+  {
+    // The WR845N writes the name (wlBasic.htm) and the key (wlSec.htm) into one object, LAN_WLAN. Both go in one order
+    // here, with the security fields as wlSec.htm sends them, so that the Wi-Fi does not go between the two. Its files
+    // also name a 5 GHz network that this model does not have; it is off and is left alone.
+    id: 'wr845n-wifi', step: 'تغيير الاسم والرمز', kind: 'router', devices: /wr845n/i, change: true,
+    run: function (env) {
+      var KEPT = ' لم يتغير شيء.', want = env.want, own = '';
+      function no(text) { return { ok: false, text: text }; }
+      function one(name) { try { return JSON.parse(Lab.kept(name) || 'null'); } catch (e) { return null; } }
+      function kept(name) { return (own && one(own + name)) || one(name); }
+      function keep(name, value) { if (own) Lab.keep(own + name, value ? JSON.stringify(value) : null); Lab.keep(name, value ? JSON.stringify(value) : null); }
+      function sign(ssid, key) { return Lab.sha256(ssid + '\n' + key); }
+      if (env.ssid === undefined) return no('هذا الزر يحتاج نسخة المختبر الجديدة، ففيها خانتا الاسم والرمز.' + KEPT);
+      if (!/^(change|verify|restore)$/.test(want || '')) return no('افتح «تغيير اسم الشبكة ورمزها» واكتب الاسم والرمز.' + KEPT);
+      if (env.key) Lab.secret(env.key);
+      var t = TpCgi(env), why = t.login();
+      if (why) return no(why + KEPT);
+      function read() {
+        var all = t.ask(5, 'LAN_WLAN', ['name', 'enable', 'SSID', 'beaconType', 'WPAAuthenticationMode', 'WPAEncryptionModes', 'IEEE11iAuthenticationMode', 'IEEE11iEncryptionModes', 'X_TP_PreSharedKey', 'X_TP_GroupKeyUpdateInterval']);
+        return all && all.length ? all.filter(function (x) { return x.enable === '1'; }) : null;
+      }
+      var on = read();
+      if (!on) return no('لم أستطع قراءة إعداد الواي فاي من الراوتر.' + KEPT);
+      if (!on.length) return no('الواي فاي مطفأ في الراوتر.' + KEPT);
+      if (on.length > 1) return no('في هذا الراوتر أكثر من شبكة تعمل، وهذا غير معروف لموديله. أرسل تقرير الراوتر كاملاً.' + KEPT);
+      var now = on[0];
+      if (!now.SSID || now.X_TP_PreSharedKey === undefined) return no('لم أستطع قراءة اسم الشبكة ورمزها من الراوتر.' + KEPT);
+      var mark = t.ask(1, 'LAN_WLAN', ['BSSID'], null, now.stack), id = String(((mark || [])[0] || {}).BSSID || '').toUpperCase().replace(/[^0-9A-F]/g, '');
+      if (id.length === 12 && !/^0+$/.test(id)) own = 'mac:' + id + '|';
+      var last = kept('wifi-new'), before = kept('wifi-old');
+      if (want === 'verify') {
+        if (!last && env.ssid && env.key) last = { ssid: String(env.ssid), sign: sign(String(env.ssid), String(env.key)) };
+        if (!last) return no('لا يوجد تغيير محفوظ لهذا الراوتر. اكتب الاسم والرمز في الخانتين ثم اضغط «تأكيد التغيير». اسم الشبكة الآن: ' + now.SSID);
+        if (sign(now.SSID, now.X_TP_PreSharedKey) === last.sign) return { ok: true, value: 'تأكد التغيير: قرأت من الراوتر الاسم «' + now.SSID + '»، والرمز مطابق للمطلوب.' };
+        return no('لم يُحفظ التغيير كما أُرسل. اسم الشبكة في الراوتر الآن: ' + now.SSID + (now.SSID === last.ssid ? '، والرمز مختلف عن المرسل.' : '.'));
+      }
+      var ssid = String(env.ssid), key = String(env.key || '');
+      if (want === 'restore') {
+        if (!before) return no('لا يوجد اسم ورمز قديمان محفوظان لهذا الراوتر. اكتب القديمين في الخانتين واضغط «تغيير».' + KEPT);
+        Lab.secret(before.key);
+        var other = otherWayBack(env, before);
+        if (other) return no(other + KEPT);
+        ssid = before.ssid;
+        key = before.key;
+      }
+      if (!ssid.trim() || ssid !== ssid.trim() || /[\r\n]/.test(ssid) || unescape(encodeURIComponent(ssid)).length > 32) return no('اسم الشبكة يجب أن يكون من 1 إلى 32 حرفاً (الحرف العربي يُحسب حرفين)، بلا فراغ في أوله أو آخره.' + KEPT);
+      if (!/^[\x21-\x7e]{8,63}$/.test(key)) return no('الرمز يجب أن يكون من 8 إلى 63 حرفاً إنجليزياً أو رقماً، بلا فراغات.' + KEPT);
+      var wpa = /^WPA/.test(now.beaconType), wpa2 = /11i$/.test(now.beaconType), PSK = 'PSKAuthentication';
+      if (!/^(WPA|11i|WPAand11i)$/.test(now.beaconType) || (wpa && now.WPAAuthenticationMode !== PSK) || (wpa2 && now.IEEE11iAuthenticationMode !== PSK)) return no('حماية الشبكة الآن ليست برمز WPA عادي (' + now.beaconType + '). اخترها من صفحة الراوتر أولاً.' + KEPT);
+      if (now.SSID === ssid && now.X_TP_PreSharedKey === key) return { ok: true, value: 'هذا هو الاسم والرمز الموجودان الآن.' + KEPT };
+      var page = t.get('/main/wlSec.htm') || t.get('/wlSec.htm');
+      if (!/"X_TP_PreSharedKey="\s*\+\s*\$\.id\("\w+"\)\.value/.test(page)) return no('صفحة الحماية في هذا الراوتر تكتب الرمز بطريقة أخرى، فلم أرسل شيئاً. أرسل تقرير الراوتر كاملاً.' + KEPT);
+      var fields = ['SSID=' + ssid, 'BeaconType=' + now.beaconType];
+      if (wpa) fields.push('WPAAuthenticationMode=' + PSK, 'WPAEncryptionModes=' + now.WPAEncryptionModes);
+      if (wpa2) fields.push('IEEE11iAuthenticationMode=' + PSK, 'IEEE11iEncryptionModes=' + now.IEEE11iEncryptionModes);
+      fields.push('X_TP_PreSharedKey=' + key, 'X_TP_GroupKeyUpdateInterval=' + (now.X_TP_GroupKeyUpdateInterval || '0'));
+
+      // Written before the order, in case the phone is cut off: the way back, and what to look for afterwards.
+      if (now.X_TP_PreSharedKey.length >= 8) keep('wifi-old', { ssid: now.SSID, key: now.X_TP_PreSharedKey });
+      keep('wifi-new', { ssid: ssid, sign: sign(ssid, key) });
+      Lab.progress('يرسل الاسم والرمز');
+      var said = null, lost = '';
+      // Sent once and never repeated.
+      try { said = t.send([[2, 'LAN_WLAN', fields, now.stack]]); } catch (e) { lost = String(e.message).slice(0, 80); }
+      Lab.log('WR845N WIFI answer ' + (lost || said));
+      var seen = null, out = false;
+      for (var i = 0; i < 4 && !out; i++) {
+        Lab.sleep(2500);
+        try { seen = (read() || [])[0] || seen; } catch (e) { out = true; }
+        if (seen && seen.SSID === ssid && seen.X_TP_PreSharedKey === key) return { ok: true, value: 'تغيّر الاسم إلى «' + ssid + '» مع الرمز المطلوب، وقرأت ذلك من الراوتر بعد الحفظ.' };
+        if (!lost && said !== 0) break;
+      }
+      // Turned down, and read back as it was: what was kept before stays.
+      if (!lost && said !== 0) {
+        if (seen && seen.SSID === now.SSID && seen.X_TP_PreSharedKey === now.X_TP_PreSharedKey) {
+          keep('wifi-new', last);
+          keep('wifi-old', before);
+          return no('لم يقبل الراوتر التغيير (' + said + ')، وبقي الاسم والرمز كما كانا.');
+        }
+        return no('رد الراوتر بخطأ (' + said + ')، ولم أتأكد من حالته. اضغط «تأكيد التغيير» بعد دقيقة.');
+      }
+      var then = ' اتصل الآن بشبكة «' + ssid + '» بالرمز ' + (want === 'restore' ? 'القديم' : 'الجديد') + '، ثم اضغط «تأكيد التغيير».';
       if (lost) return no('أُرسل، بانتظار التأكيد: انقطع الواي فاي قبل وصول الرد، وهذا طبيعي.' + then + ' إذا لم تظهر الشبكة، فابحث عن الاسم السابق.');
       if (!out) return no('قبل الراوتر الأمر، لكن الاسم والرمز لم يتغيرا بعد عند القراءة. انتظر دقيقة ثم اضغط «تأكيد التغيير».');
       return { ok: true, value: 'قبل الراوتر التغيير، وانقطع الواي فاي كما هو متوقع.' + then };
