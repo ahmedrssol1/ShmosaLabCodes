@@ -14,7 +14,7 @@
 //      decoRaw(path, payload, plain) (whole answer; only in newer builds), onu(path, body), http(method, url, headers, body), time(seconds), log, sleep, secret, md5,
 //      keep(name, value), kept(name) (remembered on the phone for this router; only in newer builds),
 //      sha256, aesEncrypt(key, iv, text), aesDecrypt(key, iv, base64), progress.
-var CODES_VERSION = '76';
+var CODES_VERSION = '77';
 // Raised together with Codes.BUILD when the screens change, so an older app says that it needs a new build.
 var LAB_BUILD = 12;
 
@@ -272,8 +272,9 @@ function decoData(a) {
 
 // The TP-Link pages that ask "/cgi" for named objects (seen on a WR845N): the sign-in is a cookie that the login page
 // itself makes, sent with each request. It is tried once: these routers lock their sign-in after some wrong tries.
+var TPCGI_OPEN = null;
 function TpCgi(env) {
-  var base = 'http://' + env.host, self = {}, cookie = '', names = '';
+  var base = 'http://' + env.host, self = {}, cookie = '', names = '', front = '', way = null;
   var NONE = '0,0,0,0,0,0';
   function get(path) { return Lab.http('GET', base + path, { 'Referer': base + '/', 'Cookie': cookie || 'x=1' }); }
   function script(html) { return (html.match(/<script\b[^>]*>[\s\S]*?<\/script>/gi) || []).map(function (x) { return x.replace(/^<script\b[^>]*>|<\/script>$/gi, ''); }).join('\n').replace(/\s+/g, ' ').trim(); }
@@ -303,13 +304,42 @@ function TpCgi(env) {
     var after = get('/');
     if (after.code !== 200 || asks(after.body || '')) {
       var said = (/(?:httpAutErrorArray|httpAuthErrorArray|authErrorArray|loginError\w*)\s*=\s*[^;]{1,120}/i.exec(after.body || '') || [''])[0];
-      Lab.log('TPCGI refused ' + after.code + ' ' + said + ' | ' + script(after.body || '').slice(0, 1500));
-      return 'لم يقبل الراوتر الدخول. تأكد من اسم المستخدم (غالباً admin) وكلمة المرور، ولا تكرر المحاولة كثيراً حتى لا يقفل الدخول.';
+      // Its page takes one administrator at a time, and says so in this variable; the sign-in of a phone that lost the
+      // Wi-Fi stays open in the router, and the phone then comes back with another address.
+      var flags = (String(after.body || '').match(/\b(?:forbidAdminLogin|isLocked|authTimes|lockTime\w*)\s*=\s*["']?-?\w+/g) || []).join(' ');
+      Lab.log('TPCGI refused ' + after.code + ' ' + said + ' | ' + flags + ' | ' + script(after.body || '').slice(0, 1500));
+      if (/forbidAdminLogin\s*=\s*["']?(?:1|true)/.test(flags)) return 'الراوتر يقبل مديراً واحداً فقط، وما زال دخول سابق مفتوحاً فيه (غالباً من هاتفك قبل انقطاع الواي فاي). كلمة المرور ليست السبب. انتظر بضع دقائق، أو أطفئ الراوتر وشغّله، ثم أعد المحاولة.';
+      return 'لم يقبل الراوتر الدخول. إذا عملت كلمة المرور هذه قبل قليل، فالأغلب أن دخولاً سابقاً ما زال مفتوحاً في الراوتر: انتظر بضع دقائق، أو أطفئه وشغّله. وإلا فتأكد من اسم المستخدم (غالباً admin) وكلمة المرور، ولا تكرر المحاولة كثيراً حتى لا يقفل الدخول.';
     }
     names = self.get('/js/oid_str.js');
     Lab.log('TPCGI signed in, names ' + names.length);
+    front = after.body || '';
+    TPCGI_OPEN = self;
     return '';
   };
+  // The order of its own "Logout", read from the menu of its pages; empty when it is not there, and nothing is sent then.
+  self.way = function () {
+    if (way !== null) return way;
+    var frames = (front.match(/src\s*=\s*\\?["'][^"'\\]+\.htm/gi) || []).map(function (x) { return '/' + x.replace(/^src\s*=\s*\\?["']/i, '').replace(/^(\.{0,2}\/)+/, ''); });
+    way = '';
+    frames.concat(['/frame/menu.htm', '/frame/top.htm', '/js/lib.js']).filter(function (x, i, a) { return a.indexOf(x) === i; }).slice(0, 6).concat(['']).forEach(function (x) {
+      if (way) return;
+      var text = '';
+      try { text = x ? self.get(x) : front; } catch (e) { }
+      var at = text.search(/cgi\/logout/);
+      if (at >= 0 && /ACT_CGI\s*,\s*["']\/cgi\/logout["']/.test(text)) way = '/cgi/logout';
+      if (at >= 0) Lab.log('TPCGI logout in ' + x + ': ' + text.slice(Math.max(0, at - 200), at + 200).replace(/\s+/g, ' '));
+    });
+    if (!way) Lab.log('TPCGI logout not found in ' + frames.join(' '));
+    return way;
+  };
+  // Signs out, so that its next sign-in is taken from any address. What it answers does not matter.
+  self.logout = function () {
+    if (TPCGI_OPEN === self) TPCGI_OPEN = null;
+    try { if (self.way()) Lab.log('TPCGI logout answer ' + self.send([[8, self.way(), []]])); } catch (e) { Lab.log('TPCGI logout ' + String(e.message).slice(0, 80)); }
+  };
+  // The router is going, or has signed out with the order itself: nothing more to send.
+  self.gone = function () { if (TPCGI_OPEN === self) TPCGI_OPEN = null; };
   self.names = function () { return names; };
   // Its pages write a variable such as ACT_OP_REBOOT; what is sent is that variable's text in the router's own files.
   function id(object) { var known = new RegExp('\\b' + object + '\\s*[=:]\\s*["\']([\\w\\/]+)').exec(names); return known ? known[1] : ''; }
@@ -1134,6 +1164,7 @@ var CODES = [
       Lab.progress('يرسل أمر إعادة التشغيل');
       // Sent once and never repeated: without an answer it may still have arrived.
       var said, lost = false, down = false;
+      t.gone();
       try { said = t.send([[7, name, []]]); } catch (e) { said = String(e.message).slice(0, 80); lost = true; }
       Lab.log('WR845N ' + name + ' = ' + real + ' -> ' + said);
       if (!lost && said !== 0) return no('لم يقبل الراوتر أمر إعادة التشغيل (' + said + ').');
@@ -1966,12 +1997,20 @@ var CODES = [
       Lab.progress('يرسل الاسم والرمز');
       var said = null, lost = '';
       // Sent once and never repeated.
-      try { said = t.send([[2, 'LAN_WLAN', fields, now.stack]]); } catch (e) { lost = String(e.message).slice(0, 80); }
+      // Signing out goes with it: afterwards the phone has another address, and the router would still hold this sign-in.
+      var orders = [[2, 'LAN_WLAN', fields, now.stack]];
+      if (t.way()) orders.push([8, t.way(), []]);
+      try { said = t.send(orders); } catch (e) { lost = String(e.message).slice(0, 80); }
       Lab.log('WR845N WIFI answer ' + (lost || said));
       var seen = null, out = false;
       for (var i = 0; i < 4 && !out; i++) {
         Lab.sleep(2500);
-        try { seen = (read() || [])[0] || seen; } catch (e) { out = true; }
+        try {
+          var rows = read();
+          // Signed out with the order, and still connected: a new sign-in to read it back, only once it is clear that the Wi-Fi stays.
+          if (!rows && !lost && orders.length > 1 && (i === 3 || said !== 0) && !t.login()) rows = read();
+          seen = (rows || [])[0] || seen;
+        } catch (e) { out = true; }
         if (seen && seen.SSID === ssid && seen.X_TP_PreSharedKey === key) return { ok: true, value: 'تغيّر الاسم إلى «' + ssid + '» مع الرمز المطلوب، وقرأت ذلك من الراوتر بعد الحفظ.' };
         if (!lost && said !== 0) break;
       }
@@ -2884,6 +2923,14 @@ var CODES = [
     to.id = 'tenda-' + model[0] + '-' + x;
     to.devices = model[1];
     CODES.push(to);
+  });
+});
+
+// Whatever a code did on the pages of TpCgi, it signs out at the end.
+CODES.forEach(function (c) {
+  ['run', 'list'].forEach(function (name) {
+    var real = c[name];
+    if (real) c[name] = function () { TPCGI_OPEN = null; try { return real.apply(c, arguments); } finally { if (TPCGI_OPEN) TPCGI_OPEN.logout(); } };
   });
 });
 
