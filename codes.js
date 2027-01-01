@@ -5,15 +5,16 @@
 // is for), change (true when it alters the device, so the lab asks first), run(ENV).
 // run returns {ok:true, value:'...'} or {ok:false, text:'why'}.
 // list(ENV), for a blocking code: the list to choose from, [{mac, name, ip, blocked}], without this phone.
-// ENV: host, user, password, device, address, port, server {url, user, password}, and in newer builds mac and want ('block', 'unblock').
+// ENV: host, user, password, device, address, port, server {url, user, password}, and in newer builds mac and want ('block', 'unblock'),
+// ssid and key (the new name and key of the Wi-Fi, with want 'change', 'verify' or 'restore').
 // A code whose step is 'فحص سريع' is the whole sign-in and quick check of its type; it returns the check's lines.
 // Lab: tenda(modules), tendaSet(module, value), deco(path, payload), c80(text, query), tplink(page),
 //      decoRaw(path, payload, plain) (whole answer; only in newer builds), onu(path, body), http(method, url, headers, body), time(seconds), log, sleep, secret, md5,
 //      keep(name, value), kept(name) (remembered on the phone for this router; only in newer builds),
 //      sha256, aesEncrypt(key, iv, text), aesDecrypt(key, iv, base64), progress.
-var CODES_VERSION = '68';
+var CODES_VERSION = '69';
 // Raised together with Codes.BUILD when the screens change, so an older app says that it needs a new build.
-var LAB_BUILD = 10;
+var LAB_BUILD = 11;
 
 // Remote management of the Archer C80 family, as its own administration page saves it: the block RMTHOST
 // with rule 0 (off), 1 (everyone) or 2 (one address), addr, port, enableHttps and httpsPort. The block's
@@ -1606,6 +1607,75 @@ var CODES = [
       Lab.log('AC8 switches ' + sw.length + ', TR-069: ' + ((sw + ' ' + code).match(/[^;{}]{0,60}(?:cwmp|tr-?069)[^;{}]{0,60}/gi) || ['no word of it']).slice(0, 8).join(' ~~ '));
       var good = lines.filter(function (x) { return x.charAt(0) === '✓'; }).length;
       return { ok: true, value: 'نجح ' + good + ' من ' + lines.length + '\n' + lines.join('\n') };
+    }
+  },
+  {
+    // The F3's own page (wireless.js) saves the name and the key with module "wifiBasicCfg" alone. Everything else in it
+    // is sent back as it was read. The change cuts the Wi-Fi, so it is confirmed by a second reading, on the new one.
+    id: 'tenda-f3-wifi', step: 'تغيير الاسم والرمز', kind: 'router', devices: /tenda\s*f3\b/i, change: true,
+    run: function (env) {
+      var KEPT = ' لم يتغير شيء.', want = env.want;
+      function no(text) { return { ok: false, text: text }; }
+      function kept(name) { try { return JSON.parse(Lab.kept(name) || 'null'); } catch (e) { return null; } }
+      function sign(ssid, key) { return Lab.sha256(ssid + '\n' + key); }
+      if (env.ssid === undefined) return no('هذا الزر يحتاج نسخة المختبر الجديدة، ففيها خانتا الاسم والرمز.' + KEPT);
+      if (!/^(change|verify|restore)$/.test(want || '')) return no('افتح «تغيير اسم الشبكة ورمزها» واكتب الاسم والرمز.' + KEPT);
+      if (env.key) Lab.secret(env.key);
+      var old = OldTenda(env);
+      if (!old) return no('لم تظهر الصفحة المعروفة لهذا الراوتر على هذا العنوان.' + KEPT);
+      if (!old.enter()) return no(old.refused + KEPT);
+      function read() {
+        var o = (old.json('/goform/getWifi?modules=wifiBasicCfg') || {}).wifiBasicCfg;
+        if (!o || typeof o.wifiSSID !== 'string' || !o.wifiSSID || !o.wifiSecurityMode || typeof o.wifiPwd !== 'string' || !/^(true|false)$/.test(o.wifiEn) || !/^(true|false)$/.test(o.wifiHideSSID)) return null;
+        if (o.wifiPwd.length >= 8) Lab.secret(o.wifiPwd);
+        return o;
+      }
+      var now = read(), last = kept('wifi-new'), before = kept('wifi-old');
+      if (!now) return no('لم أستطع قراءة إعداد الواي فاي من الراوتر.' + KEPT);
+      if (want === 'verify') {
+        if (!last) return no('لا يوجد تغيير محفوظ لهذا الراوتر لأؤكده. اسم الشبكة الآن: ' + now.wifiSSID);
+        if (sign(now.wifiSSID, now.wifiPwd) === last.sign) return { ok: true, value: 'تأكد التغيير: قرأت من الراوتر الاسم الجديد «' + now.wifiSSID + '» والرمز الجديد.' };
+        return no('لم يُحفظ التغيير كما أُرسل. اسم الشبكة في الراوتر الآن: ' + now.wifiSSID + (now.wifiSSID === last.ssid ? '، والرمز مختلف عن المرسل.' : '.'));
+      }
+      var ssid = String(env.ssid), key = String(env.key || '');
+      if (want === 'restore') {
+        if (!before) return no('لا يوجد اسم ورمز قديمان محفوظان لهذا الراوتر.' + KEPT);
+        ssid = before.ssid;
+        key = before.key;
+        Lab.secret(key);
+      }
+      if (!ssid.trim() || ssid !== ssid.trim() || unescape(encodeURIComponent(ssid)).length > 32) return no('اسم الشبكة يجب أن يكون من 1 إلى 32 حرفاً (الحرف العربي يُحسب حرفين)، بلا فراغ في أوله أو آخره.' + KEPT);
+      if (!/^[\x21-\x7e]{8,63}$/.test(key)) return no('الرمز يجب أن يكون من 8 إلى 63 حرفاً إنجليزياً أو رقماً، بلا فراغات.' + KEPT);
+      if (/^none$/i.test(now.wifiSecurityMode)) return no('الشبكة الآن مفتوحة بلا رمز، فلن يعمل الرمز الجديد. فعّل الحماية من صفحة الراوتر أولاً.' + KEPT);
+      if (now.wifiEn !== 'true') return no('الواي فاي مطفأ في الراوتر.' + KEPT);
+      if (now.wifiSSID === ssid && now.wifiPwd === key) return { ok: true, value: 'هذا هو الاسم والرمز الموجودان الآن.' + KEPT };
+      // Written before the order, in case the phone is cut off: the way back, and what to look for afterwards.
+      if (now.wifiPwd.length >= 8) Lab.keep('wifi-old', JSON.stringify({ ssid: now.wifiSSID, key: now.wifiPwd }));
+      Lab.keep('wifi-new', JSON.stringify({ ssid: ssid, sign: sign(ssid, key) }));
+      function back() { Lab.keep('wifi-new', last ? JSON.stringify(last) : null); Lab.keep('wifi-old', before ? JSON.stringify(before) : null); }
+      Lab.progress('يرسل الاسم والرمز');
+      var a = null, lost = '';
+      // Sent once and never repeated.
+      try {
+        a = old.post('/goform/setWifi', 'module1=wifiBasicCfg&wifiEn=' + now.wifiEn + '&wifiSSID=' + encodeURIComponent(ssid) + '&wifiSecurityMode=' + encodeURIComponent(now.wifiSecurityMode) +
+          '&wifiPwd=' + encodeURIComponent(key) + '&wifiHideSSID=' + now.wifiHideSSID);
+      } catch (e) { lost = String(e.message).slice(0, 80); }
+      Lab.log('F3 WIFI answer ' + (a ? a.code + ' ' + (a.answer ? 'errCode ' + a.answer.errCode : a.text) : lost));
+      if (a && !(a.answer && Number(a.answer.errCode) === 0)) {
+        back();
+        return no('لم يقبل الراوتر التغيير (' + (a.answer ? 'errCode ' + a.answer.errCode : a.code + ' ' + a.text) + ').');
+      }
+      var seen = null, out = false;
+      // A phone on a cable, or on another band, can still read it back at once.
+      for (var i = 0; i < 4 && !out; i++) {
+        Lab.sleep(2500);
+        try { seen = read(); } catch (e) { out = true; }
+        if (seen && sign(seen.wifiSSID, seen.wifiPwd) === sign(ssid, key)) return { ok: true, value: 'تغيّر الاسم إلى «' + ssid + '» مع الرمز الجديد، وقرأت ذلك من الراوتر بعد الحفظ.' };
+      }
+      var next = ' اتصل الآن بشبكة «' + ssid + '» بالرمز ' + (want === 'restore' ? 'القديم' : 'الجديد') + '، ثم اضغط «تأكيد التغيير».';
+      if (lost) return no('أُرسل التغيير وانقطع الاتصال قبل وصول الرد، فقد يكون تغيّر.' + next + ' إذا لم تظهر الشبكة، فابحث عن الاسم السابق.');
+      if (!out) return no('قبل الراوتر الأمر، لكن الاسم والرمز لم يتغيرا بعد عند القراءة. انتظر دقيقة ثم اضغط «تأكيد التغيير».');
+      return { ok: true, value: 'قبل الراوتر التغيير، وانقطع الواي فاي كما هو متوقع.' + next };
     }
   },
   {
