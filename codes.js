@@ -14,7 +14,7 @@
 //      decoRaw(path, payload, plain) (whole answer; only in newer builds), onu(path, body), http(method, url, headers, body), time(seconds), log, sleep, secret, md5,
 //      keep(name, value), kept(name) (remembered on the phone for this router; only in newer builds),
 //      sha256, aesEncrypt(key, iv, text), aesDecrypt(key, iv, base64), progress.
-var CODES_VERSION = '73';
+var CODES_VERSION = '74';
 // Raised together with Codes.BUILD when the screens change, so an older app says that it needs a new build.
 var LAB_BUILD = 12;
 
@@ -1870,8 +1870,19 @@ var CODES = [
       if (!old) return { ok: false, text: 'لم أقرأ عنوان الراوتر.' };
       var id = String((old.read('systemInfo').systemInfo || {}).statusWanMAC || '').toUpperCase().replace(/[^0-9A-F]/g, '');
       if (!/^[0-9A-F]{12}$/.test(id) || /^0+$/.test(id)) return { ok: false, text: 'لم أقرأ عنوان الراوتر.' };
+      // The router itself says whether it has a 5 GHz network, and so which names cannot be its own.
+      var wifi = (old.json('/goform/getWifi?modules=wifiBasicCfg') || {}).wifiBasicCfg, two = wifi && typeof wifi.wifiSSID === 'string' ? wifi.wifiSSID_5G !== undefined : null;
+      function fits(x) { return two === null || !(two ? /^(?:f|n)\d/i : /^ac\d/i).test(x); }
       var known = Lab.kept('mac:' + id + '|model');
+      if (known && !fits(known)) { Lab.keep('mac:' + id + '|model', null); known = null; }
       if (!name) return known ? { ok: true, value: known, model: known } : { ok: false, text: 'لم يُكتب موديل هذا الراوتر من قبل.' };
+      var bands = two ? 'شبكتان (2.4 و5)' : 'شبكة 2.4 فقط';
+      if (!fits(name)) return { ok: false, model: known || '', text: 'الموديل المكتوب لا يطابق هذا الراوتر: كتبت ' + name + '، وفي الراوتر ' + bands + '.' + (known ? ' وهو محفوظ باسم ' + known + '.' : ' اقرأ الموديل من ملصقه.') };
+      // Both could be true, so the user says which. Builds before that question take the name as it is written.
+      if (known && known.toLowerCase() !== name.toLowerCase() && env.want !== 'keep' && env.build >= 13) return {
+        ok: false, model: known, text: 'الموديل المكتوب يختلف عن المحفوظ: هذا الراوتر محفوظ باسم ' + known + '، وكتبت ' + name + '.',
+        offer: { title: 'موديل الراوتر', text: 'يُحفظ هذا الراوتر باسم ' + name + ' بدل ' + known + '.', button: 'نعم، هو ' + name, want: 'keep' }
+      };
       if (!known || known.toLowerCase() !== name.toLowerCase()) Lab.keep('mac:' + id + '|model', name);
       return { ok: true, value: name };
     }
