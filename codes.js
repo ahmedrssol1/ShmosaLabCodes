@@ -15,9 +15,15 @@
 //      decoRaw(path, payload, plain) (whole answer; only in newer builds), onu(path, body), http(method, url, headers, body), time(seconds), log, sleep, secret, md5,
 //      keep(name, value), kept(name) (remembered on the phone for this router; only in newer builds),
 //      sha256, aesEncrypt(key, iv, text), aesDecrypt(key, iv, base64), progress.
-var CODES_VERSION = '85';
+// From build 15 on:
+// form: a box of the code's own, { title, note, fields: [{ name, label, type: 'text'|'number'|'secret'|'choice'|'device',
+//      value, options: [{ value, label }], needed, min }], buttons: [{ want, label, confirm, main }] }; what is typed is ENV.inputs.
+// The reply can carry rows: [{ title, text, button, want, confirm }], firmware, and address (the device's own on the internet side).
+// undo: the want that takes a change back. keep('backup:' + step, ...) makes «إرجاع» appear for that step; what is kept is encrypted.
+// A change that was sent must be read back before it is called done: a code is never run a second time by itself.
+var CODES_VERSION = '87';
 // Raised together with Codes.BUILD when the screens change, so an older app says that it needs a new build.
-var LAB_BUILD = 14;
+var LAB_BUILD = 15;
 
 // Remote management of the Archer C80 family, as its own administration page saves it: the block RMTHOST
 // with rule 0 (off), 1 (everyone) or 2 (one address), addr, port, enableHttps and httpsPort. The block's
@@ -960,10 +966,374 @@ function serverLink(env) {
     (!already && was && was !== now[f.url] ? '\nمُسح السيرفر السابق: ' + site(was) + '، وهو محفوظ لـ«إلغاء الربط».' : '') };
 }
 
+// Huawei ONUs and ONTs, as the pages of one of them were read (codes 86): the lists are written into the pages as
+// calls, new WanPPP("...", ...), whose fields are named by function WanPPP(domain, ...) in the same or another page.
+// Nothing here runs the device's own scripts. Each page carries a token that one change may use.
+function HuaweiOnu(env) {
+  var self = { pages: {} };
+  function plain(s) { return String(s).replace(/\\x([0-9a-f]{2})/gi, function (a, h) { return String.fromCharCode(parseInt(h, 16)); }).replace(/\\(["'\\\/])/g, '$1'); }
+  self.page = function (path, fresh) {
+    if (!fresh && self.pages[path] !== undefined) return self.pages[path];
+    var r = Lab.onu(path), text = r.code === 200 ? r.body || '' : '';
+    Lab.log('ONU ' + path + ' ' + r.code + ' ' + text.length);
+    return self.pages[path] = text;
+  };
+  self.names = function (text, cls) {
+    var m = new RegExp('function\\s+' + cls + '\\s*\\(([^)]*)\\)').exec(text);
+    return m ? m[1].split(',').map(function (x) { return x.trim(); }) : [];
+  };
+  self.calls = function (text) {
+    var out = [], re = /new\s+(\w+)\s*\(((?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^()"'])*)\)/g, m;
+    while ((m = re.exec(text))) {
+      var args = (m[2].match(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'/g) || []).map(function (a) { return plain(a.slice(1, -1)); });
+      if (args.length) out.push({ cls: m[1], args: args });
+    }
+    return out;
+  };
+  self.token = function (text) {
+    var tag = (text.match(/<input\b[^>]*>/gi) || []).filter(function (x) { return /\bid\s*=\s*["']?(?:hw)?onttoken\b/i.test(x); })[0] || '';
+    var m = /\bvalue\s*=\s*["']([^"']{8,})["']/i.exec(tag);
+    if (m) Lab.secret(m[1]);
+    return m ? m[1] : '';
+  };
+  // The name under which the page itself sends each of its fields: <li id="URL" ... BindField="x.URL" ...>
+  self.binds = function (text) {
+    var out = {};
+    (text.match(/<li\b[^>]*>/gi) || []).forEach(function (li) {
+      var id = /\bid\s*=\s*["']?([\w.]+)/i.exec(li), to = /\bBindField\s*=\s*["']([^"']+)["']/i.exec(li);
+      if (id && to && !/^Empty$/i.test(to[1]) && !out[id[1]]) out[id[1]] = to[1];
+    });
+    return out;
+  };
+  self.send = function (path, fields, token) {
+    var body = Object.keys(fields).map(function (k) { return encodeURIComponent(k) + '=' + encodeURIComponent(fields[k]); }).concat('x.X_HW_Token=' + encodeURIComponent(token)).join('&');
+    var code;
+    try { code = Lab.onu(path, body).code; } catch (e) { code = String(e.message).slice(0, 60); }
+    Lab.log('ONU sent ' + path + ' fields ' + Object.keys(fields).join(' ') + ' -> ' + code);
+    return code;
+  };
+  // The internet lines. own: with the address; raw: the whole page, for the ports bound to a line.
+  self.lines = function (fresh) {
+    var list = self.page('/html/bbsp/common/wan_list.asp', fresh), info = self.page('/html/bbsp/common/wan_list_info.asp');
+    var out = self.calls(list).filter(function (c) { return /^Wan(PPP|IP)$/.test(c.cls) && /^InternetGatewayDevice\.WANDevice\./.test(c.args[0]); }).map(function (c) {
+      var names = self.names(info, c.cls); if (!names.length) names = self.names(list, c.cls);
+      var o = { cls: c.cls, domain: c.args[0], fields: {} };
+      names.forEach(function (n, i) { if (n && c.args[i] !== undefined) o.fields[n] = c.args[i]; });
+      var f = o.fields;
+      o.type = (f.ExServiceList || f.ServiceList || '').toUpperCase();
+      o.up = c.args.indexOf('Connected') >= 0 && c.args.indexOf('Disconnected') < 0;
+      o.routed = c.args.indexOf('IP_Routed') >= 0;
+      o.ip = c.args.filter(function (a) { return /^\d{1,3}(\.\d{1,3}){3}$/.test(a); })[0] || '';
+      if (f.Username) Lab.secret(f.Username);
+      if (f.Password) Lab.secret(f.Password);
+      return o;
+    });
+    out.only = /var\s+Tr069WanOnlyRead\s*=\s*["']?1/.test(list);
+    out.ports = self.calls(list).filter(function (c) { return c.args.some(function (a) { return /\b(?:LAN|SSID)\d/i.test(a); }); }).map(function (c) { return c.args.join('|'); }).sort().join('\n');
+    return out;
+  };
+  // The one line that carries the subscription.
+  self.main = function (lines) {
+    var found = lines.filter(function (w) { return w.cls === 'WanPPP' && w.routed && /INTERNET/.test(w.type); });
+    return found.length === 1 ? found[0] : null;
+  };
+  self.id = function (line) { return Lab.md5(line.fields.Username + '|' + line.domain).slice(0, 12); };
+  return self;
+}
+function onuNo(text) { return { ok: false, text: text }; }
+function onuOld(env) { return env.build >= 15 ? null : onuNo('تحتاج هذه الخطوة المختبر 15. لم يتغير شيء.'); }
+
+// The service type of the internet line, and nothing else of it: the page would send the whole line with the
+// subscription's password, which it shows only encrypted, so the one field is sent alone. want: read, change, restore.
+function onuService(env) {
+  var old = onuOld(env); if (old) return old;
+  var want = env.want || 'change', KEY = 'backup:نوع الخدمة', onu = HuaweiOnu(env), lines = onu.lines(), line = onu.main(lines);
+  if (!lines.length) return onuNo('لم أجد خطوط الإنترنت في صفحات هذا الجهاز، ولم يتغير شيء.');
+  if (!line) return onuNo('لم أجد خط اشتراك واحداً داخل هذا الجهاز (وجدت ' + lines.length + ')، فلم أغيّر شيئاً.');
+  var f = line.fields, WATCH = ['Username', 'VlanId', 'MultiVlanID', 'Pri8021', 'PriPolicy', 'DefaultPri', 'NATEnable', 'X_HW_NatType', 'DialMode', 'ConnectionControl', 'IPv4Enable', 'IPv6Enable', 'MaxMRUSize', 'X_HW_LowerLayers'];
+  if (want === 'read') return { ok: true, value: 'نوع الخدمة ' + line.type + '، والخط ' + (line.up ? 'متصل' : 'غير متصل') };
+  // Without these it could not be told afterwards that the rest of the line stayed as it was.
+  var missing = ['Username', 'VlanId', 'ServiceList'].filter(function (k) { return !f[k] || /^\*+$/.test(f[k]); });
+  if (missing.length) return onuNo('لم أستطع قراءة كل إعدادات الخط (' + missing.join('، ') + ')، فلم أغيّر شيئاً.');
+  if (!/^InternetGatewayDevice\.WANDevice\.\d+\.WANConnectionDevice\.\d+\.WANPPPConnection\.\d+$/.test(line.domain)) return onuNo('مسار الخط غير معروف، فلم أغيّر شيئاً.');
+  var saved = {}, id = onu.id(line), to;
+  try { saved = JSON.parse(Lab.kept(KEY) || '{}'); } catch (e) { }
+  if (want === 'restore') {
+    if (!saved[id]) return onuNo('النوع القديم المحفوظ ليس لهذا الخط، فلم أغيّر شيئاً.');
+    to = saved[id];
+  } else {
+    if (/TR069/.test(line.type)) return { ok: true, value: 'نوع الخدمة ' + line.type + '، وكان كذلك قبل المحاولة. السيرفر يستطيع العمل عليه.' };
+    to = { INTERNET: 'TR069_INTERNET', VOIP_INTERNET: 'TR069_VOIP_INTERNET' }[line.type];
+    if (!to) return onuNo('نوع الخدمة الآن ' + line.type + '، ولا أعرف ما يقابله مع السيرفر. لم يتغير شيء.');
+    if (lines.some(function (w) { return w !== line && /TR069/.test(w.type); })) return onuNo('يوجد خط آخر في الجهاز مخصص للسيرفر، ولا يقبل الجهاز اثنين. لم يتغير شيء.');
+    if (lines.only) return onuNo('هذا الجهاز يقفل الخط بعد إضافة TR069 إليه، فلا أستطيع إرجاعه. لم يتغير شيء.');
+    if (!line.up) return onuNo('خط الإنترنت غير متصل الآن. شغّل الإنترنت أولاً، حتى أتأكد بعد التغيير أنه عاد. لم يتغير شيء.');
+  }
+  function clear() { delete saved[id]; Lab.keep(KEY, Object.keys(saved).length ? JSON.stringify(saved) : null); }
+  if (to === line.type) { clear(); return { ok: true, value: 'نوع الخدمة ' + to + ' كما كان، فلم يلزم تغيير.' }; }
+  var page = onu.page('/html/bbsp/wan/wan.asp', true), bind = onu.binds(page).ServiceList;
+  if (!/^y\.\w+$/.test(bind || '')) {
+    Lab.log('ONU wan fields ' + JSON.stringify(onu.binds(page)).slice(0, 1500));
+    return onuNo('لم أجد في صفحة الجهاز اسم خانة نوع الخدمة، فلم أرسل شيئاً. أرسل تقريره لأضيفه.');
+  }
+  if (want !== 'restore' && (page + onu.page('/html/bbsp/common/wan_list_info.asp') + onu.page('/html/bbsp/common/wan_servicelist.js')).indexOf(to) < 0) return onuNo('هذا الجهاز لا يذكر النوع ' + to + ' في صفحاته، فلم أرسل شيئاً.');
+  var token = onu.token(page);
+  if (!token) return onuNo('لم أجد رمز الحفظ في صفحة الجهاز، فلم أرسل شيئاً.');
+  // The first one kept is the original, and stays.
+  if (want !== 'restore' && !saved[id]) { saved[id] = line.type; Lab.keep(KEY, JSON.stringify(saved)); }
+  var back = { title: 'إرجاع نوع الخدمة', text: 'النوع القديم: ' + (saved[id] || '') + '\nيُرسل وحده، وقد ينقطع الإنترنت لحظات.', button: 'إرجاع', want: 'restore' };
+  Lab.progress('يغيّر نوع الخدمة إلى ' + to);
+  var fields = {}; fields[bind] = to;
+  var code = onu.send('/html/bbsp/wan/complex.cgi?y=' + line.domain + '&RequestFile=html/bbsp/wan/confirmwancfginfo.html', fields, token), now = null, all = null;
+  for (var i = 0; i < 18; i++) {
+    Lab.sleep(5000);
+    try { all = onu.lines(true); now = all.filter(function (w) { return w.domain === line.domain; })[0] || null; } catch (e) { Lab.log('ONU read again: ' + e.message); now = null; }
+    if (now && now.type === to && now.up) break;
+    // Still the old type after some readings: it was not taken.
+    if (now && now.type === line.type && i >= 3) break;
+    Lab.progress(now && now.type === to ? 'تغيّر النوع، ينتظر رجوع الإنترنت' : 'ينتظر رد الجهاز');
+  }
+  function bad(text) { var r = onuNo(text); if (want !== 'restore') r.offer = back; return r; }
+  if (!now) return bad('أُرسل التغيير (' + code + ')، ولم أستطع قراءة الخط بعده. تأكد من صفحة الجهاز، أو اضغط «إرجاع».');
+  if (now.type === line.type) { if (want !== 'restore') clear(); return onuNo('لم يقبل الجهاز تغيير النوع وحده (' + code + '). بقي ' + now.type + '، ولم أرسل شيئاً آخر.'); }
+  var changed = WATCH.filter(function (k) { return f[k] !== undefined && now.fields[k] !== f[k]; });
+  if (f.Password && !now.fields.Password) changed.push('Password');
+  if (lines.ports !== all.ports) changed.push('ربط المنافذ');
+  if (now.type !== to) return bad('صار نوع الخدمة ' + now.type + ' بدل ' + to + '.');
+  if (changed.length) return bad('تغيّر النوع، لكن تغيّر معه: ' + changed.join('، ') + '. اضغط «إرجاع»، وتأكد من صفحة WAN.');
+  if (!now.up) return bad('تغيّر النوع إلى ' + to + '، لكن الإنترنت لم يعد خلال دقيقة ونصف. انتظر قليلاً أو اضغط «إرجاع».');
+  if (want === 'restore') clear();
+  return { ok: true, value: 'نوع الخدمة الآن ' + to + (want === 'restore' ? ' كما كان' : '') + '. الإنترنت متصل، ولم يتغير اليوزر ولا VLAN' + (lines.ports ? ' ولا ربط المنافذ' : '') + '. قرأت ذلك من الجهاز بعد الحفظ.' + (lines.ports ? '' : '\nلم أجد ربط المنافذ في الصفحات، فلم أتأكد منه.') };
+}
+
+// The TR-069 server of an ONU. It works only on a line whose service type has TR069 in it. want: '' or 'replace', 'off', 'read'.
+function onuServer(env) {
+  var old = onuOld(env); if (old) return old;
+  var KEY = 'backup:الربط بالسيرفر', PATH = '/html/ssmp/tr069/tr069.asp', onu = HuaweiOnu(env), want = env.want || '', to = env.server || {};
+  function read(fresh) {
+    var text = onu.page(PATH, fresh), c = onu.calls(text).filter(function (x) { return x.cls === 'stCWMP' && /ManagementServer$/.test(x.args[0]); })[0], names = onu.names(text, 'stCWMP'), o = {};
+    if (!c) return null;
+    names.forEach(function (n, i) { o[n] = c.args[i]; });
+    return o.URL === undefined || o.EnableCWMP === undefined || o.PeriodicInformEnable === undefined || o.PeriodicInformInterval === undefined ? null : o;
+  }
+  function site(url) { return String(url || '').replace(/^([a-z]+:\/\/)(?:[^@\/]*@)?([^\/?#]+).*$/i, '$1$2'); }
+  var now = read(true);
+  if (!now) return onuNo('لم أجد إعداد TR-069 كما أعرفه في هذا الجهاز، ولم يتغير شيء.');
+  if (want === 'read') return { ok: true, value: now.URL ? 'السيرفر المسجّل: ' + site(now.URL) + '، كل ' + now.PeriodicInformInterval + ' ثانية' : 'لا يوجد سيرفر مسجّل' };
+  var kept = null, next;
+  try { kept = JSON.parse(Lab.kept(KEY) || 'null'); } catch (e) { }
+  if (want === 'off') {
+    if (!kept || now.URL !== kept.wrote) return onuNo('هذا الجهاز غير مربوط من هذا الهاتف، فلم يتغير شيء.' + (now.URL ? ' السيرفر المسجّل: ' + site(now.URL) : ''));
+    next = kept.before;
+  } else {
+    if (!/^https?:\/\/[^\s\/]+\S*$/i.test(to.url || '')) return onuNo('لم تكتب رابط السيرفر بعد، وهذا ليس عطلاً. اكتبه مرة واحدة في «السيرفر». لم يتغير شيء.');
+    var line = onu.main(onu.lines());
+    if (!line) return onuNo('لم أجد خط اشتراك واحداً داخل هذا الجهاز، فلم أغيّر شيئاً.');
+    if (!/TR069/.test(line.type)) return onuNo('نوع الخدمة ' + line.type + ' لا يسمح للسيرفر بالعمل. غيّر «نوع الخدمة» أولاً. لم يتغير شيء.');
+    if (now.URL && now.URL !== to.url && !(kept && kept.wrote === now.URL) && want !== 'replace') {
+      var ask = onuNo('يوجد سيرفر آخر مسجّل في الجهاز: ' + site(now.URL) + '. لم يتغير شيء.');
+      ask.offer = { title: 'تبديل السيرفر', text: 'المسجّل الآن: ' + site(now.URL) + '\nقد يكون للشركة. الجديد: ' + site(to.url) + '\nيُحفظ القديم لـ«إلغاء الربط»، لكن باسورده لا يظهر فلا يمكن إرجاعه.', button: 'تبديل', want: 'replace' };
+      return ask;
+    }
+    next = { EnableCWMP: '1', PeriodicInformEnable: '1', PeriodicInformInterval: '300', URL: to.url, Username: to.user || '' };
+  }
+  var page = onu.page(PATH), binds = onu.binds(page), fields = {}, missing = [];
+  Object.keys(next).forEach(function (k) {
+    if (String(now[k]) === String(next[k])) return;
+    if (/^x\.\w+$/.test(binds[k] || '')) fields[binds[k]] = next[k]; else missing.push(k);
+  });
+  if (want !== 'off' && to.password) { if (/^x\.\w+$/.test(binds.Password || '')) fields[binds.Password] = to.password; else missing.push('Password'); }
+  if (missing.length) { Lab.log('ONU tr069 fields ' + JSON.stringify(binds)); return onuNo('لم أجد في صفحة الجهاز خانة: ' + missing.join('، ') + '. لم أرسل شيئاً. أرسل تقريره لأضيفها.'); }
+  // The page itself sends the address every time.
+  if (Object.keys(fields).length && binds.URL) fields[binds.URL] = next.URL;
+  var token = onu.token(page);
+  if (!token) return onuNo('لم أجد رمز الحفظ في صفحة الجهاز، فلم أرسل شيئاً.');
+  if (want !== 'off') {
+    // A second press must not take the lab's own setting for the one before it.
+    if (!kept || (now.URL !== kept.wrote && now.URL !== to.url)) { kept = { before: {} }; ['EnableCWMP', 'PeriodicInformEnable', 'PeriodicInformInterval', 'URL', 'Username'].forEach(function (k) { if (now[k] !== undefined) kept.before[k] = now[k]; }); }
+    kept.wrote = to.url;
+    Lab.keep(KEY, JSON.stringify(kept));
+  }
+  var code = 'لم يلزم إرسال', wrong;
+  function differs(s) { return Object.keys(next).filter(function (k) { return s[k] !== undefined && String(s[k]) !== String(next[k]); }); }
+  if (Object.keys(fields).length) {
+    Lab.progress(want === 'off' ? 'يلغي الربط بالسيرفر' : 'يربط الجهاز بالسيرفر');
+    code = onu.send('/html/ssmp/tr069/set.cgi?x=InternetGatewayDevice.ManagementServer&RequestFile=html/ssmp/tr069/tr069.asp', fields, token);
+    for (var i = 0; i < 4; i++) {
+      Lab.sleep(2000);
+      try { now = read(true) || now; } catch (e) { Lab.log('ONU read again: ' + e.message); }
+      if (!differs(now).length) break;
+    }
+  }
+  wrong = differs(now);
+  if (wrong.length) return onuNo('لم يقبل الجهاز الإعداد كاملاً (' + code + '). الخانات المختلفة: ' + wrong.join('، ') + '. المسجّل الآن: ' + (site(now.URL) || 'لا يوجد سيرفر'));
+  if (want === 'off') { Lab.keep(KEY, null); return { ok: true, value: 'أُلغي الربط، وعاد الإعداد القديم' + (now.URL ? ': ' + site(now.URL) + '. باسورد السيرفر القديم لا يظهر، فلم يرجع.' : ': بلا سيرفر.') + ' قرأت ذلك من الجهاز.' }; }
+  return { ok: true, value: 'محفوظ، بانتظار السيرفر. الرابط ' + site(now.URL) + '، كل 5 دقائق. قرأت ذلك من الجهاز.' + (to.password ? '\nلا يعرض الجهاز الباسورد، فلم أتأكد منه.' : '') + '\nلا يُعد الربط ناجحاً حتى يظهر الجهاز في السيرفر.' };
+}
+
+// Opens the ONU's own page from the internet side with one rule (HTTP, every address), and removes that rule only.
+function onuRemote(env, want) {
+  var old = onuOld(env); if (old) return old;
+  var KEY = 'onu-remote', BASE = 'InternetGatewayDevice.X_HW_Security.AclServices.WanAccess', PATH = '/html/bbsp/wanacl/wanacl.asp', onu = HuaweiOnu(env);
+  var line = onu.main(onu.lines());
+  if (!line) return onuNo('لم أجد خط اشتراك واحداً داخل هذا الجهاز، ولم يتغير شيء.');
+  var page = onu.page(PATH, true), more = (page.match(/src\s*=\s*["'][^"']*acl[^"']*\.(?:asp|js)/gi) || []).map(function (s) {
+    var p = s.replace(/^[^"']*["']/, '').replace(/[?#].*$/, '');
+    return p[0] === '/' ? p : '/html/bbsp/' + (/^\.\.\//.test(p) ? p.replace(/^(\.\.\/)+/, '') : 'wanacl/' + p);
+  }), cls = null, names = [];
+  function all(fresh) { return onu.page(PATH, fresh) + '\n' + more.map(function (p) { return onu.page(p, fresh); }).join('\n'); }
+  var text = all(false), re = /function\s+(\w+)\s*\(([^)]*)\)/g, m;
+  while ((m = re.exec(text))) if (/WanName/i.test(m[2]) && /Protocol/i.test(m[2])) { names = m[2].split(',').map(function (x) { return x.trim(); }); cls = m[1]; break; }
+  if (!cls) { Lab.log('ONU acl classes ' + (text.match(/function\s+\w+\s*\([^)]*\)/g) || []).join(' ; ').slice(0, 1500)); return onuNo('لم أجد قائمة الإدارة عن بعد كما أعرفها في هذا الجهاز، ولم يتغير شيء. أرسل تقريره.'); }
+  function rules(t) {
+    return onu.calls(t).filter(function (c) { return c.args[0].indexOf(BASE + '.') === 0; }).map(function (c) {
+      var o = { domain: c.args[0] };
+      names.forEach(function (n, i) { o[/WanName/i.test(n) ? 'wan' : /Protocol/i.test(n) ? 'protocol' : /SrcIP/i.test(n) ? 'from' : /Enable/i.test(n) ? 'on' : n] = c.args[i]; });
+      return o;
+    });
+  }
+  // How the page names a line in a rule is taken from the function with which it finds the line again.
+  var body = (/function\s+GetSelectedWan\s*\([^)]*\)\s*\{([\s\S]{0,900}?)\n?\}\s*(?:function|var|<)/.exec(text + onu.page('/html/bbsp/common/wan_list.asp') + '<') || [])[1] || '', d = line.domain.split('.');
+  var name = /domainTowanname/.test(body) ? 'wan' + d[2] + '.' + d[4] + '.ppp' + d[6] : /\.domain\b/.test(body) ? line.domain : '';
+  var now = rules(text), mine = Lab.kept(KEY), web = now.filter(function (r) { return r.on === '1' && /HTTP/i.test(r.protocol || '') && (!name || r.wan === name); });
+  Lab.log('ONU acl ' + cls + '(' + names.join(',') + ') rules ' + now.length + ' wan ' + name);
+  var kind = /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|^10\.|^192\.168\.|^172\.(1[6-9]|2\d|3[01])\./.test(line.ip) ? ' عنوان هذا الخط خاص من الشركة، فلا تُفتح الصفحة من أي مكان، بل من شبكة الشركة فقط إن سمحت.' : '';
+  function state(list) { return list.length ? 'مفتوحة (HTTP)' + (list.some(function (r) { return !r.from; }) ? ' لكل العناوين' : ' لعناوين محددة') : 'مغلقة'; }
+  if (want === 'read') return { ok: true, value: 'الإدارة عن بعد ' + state(web) + '.' + kind };
+  var token = onu.token(page);
+  if (!token) return onuNo('لم أجد رمز الحفظ في صفحة الجهاز، فلم أرسل شيئاً.');
+  var fields = {};
+  if (want === 'close') {
+    var target = now.filter(function (r) { return r.domain === mine; })[0];
+    if (!target) { if (mine) Lab.keep(KEY, null); return web.length ? onuNo('توجد قاعدة مفتوحة لم يضفها المختبر من هذا الهاتف، فلم أحذفها.') : { ok: true, value: 'الإدارة عن بعد مغلقة، وكانت كذلك قبل المحاولة.' }; }
+    fields[target.domain] = '';
+    onu.send('/html/bbsp/wanacl/del.cgi?x=' + BASE + '&RequestFile=html/bbsp/wanacl/wanacl.asp', fields, token);
+    Lab.sleep(2000);
+    now = rules(all(true));
+    if (now.some(function (r) { return r.domain === target.domain && r.on === '1'; })) return onuNo('لم يقبل الجهاز الإغلاق. الإدارة عن بعد ما زالت مفتوحة، فأغلقها من صفحته.');
+    Lab.keep(KEY, null);
+    return { ok: true, value: 'الإدارة عن بعد مغلقة، وقرأت ذلك من الجهاز بعد الحفظ.' };
+  }
+  if (web.some(function (r) { return !r.from; })) return { ok: true, value: 'الإدارة عن بعد مفتوحة لكل العناوين، وكانت كذلك قبل المحاولة.' + kind };
+  if (!name) { Lab.log('ONU GetSelectedWan ' + body.slice(0, 800)); return onuNo('لم أعرف كيف يسمّي هذا الجهاز خط الإنترنت في القاعدة، فلم أرسل شيئاً. أرسل تقريره.'); }
+  var before = now.map(function (r) { return r.domain; });
+  onu.send('/html/bbsp/wanacl/add.cgi?x=' + BASE + '&RequestFile=html/bbsp/wanacl/wanacl.asp', { 'x.WanName': name, 'x.Enable': '1', 'x.Protocol': 'HTTP', 'x.SrcIPPrefix': '' }, token);
+  Lab.sleep(2000);
+  var added = rules(all(true)).filter(function (r) { return before.indexOf(r.domain) < 0; })[0];
+  if (!added) return onuNo('لم يقبل الجهاز القاعدة. الإدارة عن بعد كما كانت.');
+  Lab.keep(KEY, added.domain);
+  if (added.on !== '1' || !/HTTP/i.test(added.protocol || '') || added.wan !== name) return onuNo('أضاف الجهاز قاعدة مختلفة عن المطلوب. اضغط «إغلاق» لحذفها.');
+  return { ok: true, value: 'الإدارة عن بعد مفتوحة (HTTP) لكل العناوين، وقرأت ذلك من الجهاز بعد الحفظ.' + kind + '\nدخول هذا الجهاز الثابت معروف، فأغلقها بعد الانتهاء.' };
+}
+
+// The address of the line, and the firmware, which comes with every result from then on.
+function onuAddress(env) {
+  var old = onuOld(env); if (old) return old;
+  var onu = HuaweiOnu(env), lines = onu.lines(), line = onu.main(lines), info = '';
+  try { info = (/\bV\d{1,3}R\d{1,3}C\d{1,3}\w*/.exec(onu.page('/html/ssmp/deviceinfo/deviceinfo.asp').replace(/\\x2e/gi, '.')) || [])[0] || ''; } catch (e) { }
+  if (!line) { var r = onuNo('لم أجد خط اشتراك واحداً داخل هذا الجهاز.'); r.firmware = info; return r; }
+  var ip = line.ip, kind = !line.up || !ip || /^(0\.|169\.254\.)/.test(ip) ? '' : /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(ip) ? 'خاص من الشركة (CGNAT): لا يُفتح من الإنترنت' : /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(ip) ? 'خاص: لا يُفتح من الإنترنت' : 'عام';
+  if (!kind) return { ok: false, text: 'الخط غير متصل، أو بلا عنوان.', firmware: info };
+  return { ok: true, value: 'الخط متصل. عنوان ' + kind + '. نوع الخدمة ' + line.type + '.', address: ip, firmware: info };
+}
+
+// Restarts a Huawei ONU or ONT by the order that its own pages carry. Only the order named ResetBoard is ever sent:
+// the same pages also hold the one that wipes all settings.
+function onuRestart(env) {
+  var old = onuOld(env); if (old) return old;
+  var onu = HuaweiOnu(env), ORDER = /set\.cgi\?x=(InternetGatewayDevice\.[\w.]*ResetBoard)\b/, found = null;
+  ['/html/ssmp/reset/reset.asp', '/html/ssmp/cfgfile/cfgfile.asp', '/html/ssmp/accoutcfg/ontmngt.asp', '/html/ssmp/devmanage/devmanage.asp'].some(function (p) {
+    var text = onu.page(p, true).replace(/['"]\s*\+\s*['"]/g, ''), m = ORDER.exec(text), token = m && onu.token(text);
+    if (!m) Lab.log('ONU orders in ' + p + ': ' + (text.match(/\w+\.cgi\?[\w.=&\/]*/g) || []).join(' ').slice(0, 500));
+    if (m && token) found = { page: p, path: m[1], token: token };
+    return !!found;
+  });
+  if (!found) return onuNo('لم أجد أمر إعادة التشغيل في صفحات هذا الجهاز، فلم أرسل شيئاً. أرسل تقريره لأضيفه.');
+  Lab.progress('يعيد تشغيل الجهاز');
+  var code = onu.send(found.page.replace(/[^\/]+$/, '') + 'set.cgi?x=' + found.path + '&RequestFile=' + found.page.slice(1), {}, found.token), down = false;
+  for (var i = 0; i < 8 && !down; i++) {
+    Lab.sleep(4000);
+    try { down = Lab.onu('/html/ssmp/deviceinfo/deviceinfo.asp').code !== 200; } catch (e) { down = true; }
+  }
+  if (!down) return onuNo('أُرسل الأمر (' + code + ')، لكن الجهاز بقي يرد نصف دقيقة. يبدو أنه لم يُعد التشغيل.');
+  return { ok: true, value: 'توقف الجهاز عن الرد بعد الأمر، فهو يعيد التشغيل. يعود خلال دقيقتين تقريباً.' };
+}
+
+// Single readings of a Huawei ONT. The fields are found by the names that its own pages give them, and what is not
+// found is written into the report by name only.
+function ontRead(env, what) {
+  var old = onuOld(env); if (old) return old;
+  var onu = HuaweiOnu(env), pages = what === 'uptime' ? ['/html/ssmp/deviceinfo/deviceinfo.asp']
+    : ['/html/amp/wlanbasic/WlanBasic.asp', '/html/amp/wlanbasic/WlanBasic5G.asp', '/html/amp/wlanbasic/simplewificfg.asp', '/html/amp/wlaninfo/wlaninfo.asp'];
+  var want = { ssid: /^(?:ssid|ssidname)$/i, key: /^(?:psk|presharedkey|keypassphrase|value)$/i, uptime: /^(?:dev(?:ice)?|sys(?:tem)?)?_?(?:up_?time|run_?time)$/i }[what];
+  var where = { ssid: /WLANConfiguration\.\d+$/, key: /WLANConfiguration\.\d+\.PreSharedKey\.1$/, uptime: /./ }[what], out = [], shapes = {};
+  pages.forEach(function (p) {
+    var text = ''; try { text = onu.page(p); } catch (e) { }
+    onu.calls(text).forEach(function (c) {
+      var names = onu.names(text, c.cls);
+      if (names.length) shapes[c.cls + '(' + names.join(',') + ')'] = 1;
+      if (!where.test(c.args[0] || '')) return;
+      names.forEach(function (n, i) {
+        var v = c.args[i];
+        if (!want.test(n) || !v || /^\*+$/.test(v) || out.indexOf(v) >= 0) return;
+        if (what === 'key' ? v.length >= 8 && v.length <= 63 : what === 'uptime' ? /^\d+$/.test(v) : true) out.push(v);
+      });
+    });
+  });
+  if (!out.length) {
+    Lab.log('ONT ' + what + ' shapes ' + Object.keys(shapes).join(' ; ').slice(0, 2500));
+    return onuNo(what === 'key' ? 'لا يعرض الجهاز رمز الشبكة كما أعرفه.' : 'لم أجدها في صفحات الجهاز كما أعرفها.');
+  }
+  if (what === 'key') out.forEach(function (v) { Lab.secret(v); });
+  return { ok: true, value: what === 'uptime' ? Lab.time(out[0]) : out.slice(0, 2).join('، ') };
+}
+
 var CODES = [
   {
     id: 'server-link', step: 'الربط بالسيرفر', kind: 'router', devices: /archer|c80|deco|tenda(?!\s*(?:ac(?:6|8|19)|f3)\b)/i, change: true,
     run: function (env) { return serverLink(env); }
+  },
+  {
+    id: 'onu-address', step: 'عنوان الإنترنت', kind: 'onu', devices: /^(?:ONU|ONT)\s+Huawei\b/i, change: false,
+    run: onuAddress
+  },
+  {
+    // Written from the pages of one ONU; not tried on a device yet.
+    id: 'onu-service', step: 'نوع الخدمة', kind: 'onu', devices: /^(?:ONU|ONT)\s+Huawei\b/i, change: true, critical: true, undo: 'restore',
+    run: onuService
+  },
+  {
+    id: 'onu-server', step: 'الربط بالسيرفر', kind: 'onu', devices: /^(?:ONU|ONT)\s+Huawei\b/i, change: true, critical: true, undo: 'off',
+    run: onuServer
+  },
+  {
+    id: 'onu-remote', step: 'الإدارة عن بعد', kind: 'onu', devices: /^(?:ONU|ONT)\s+Huawei\b/i, change: true, undo: 'close',
+    run: function (env) { return onuRemote(env, env.want || 'open'); }
+  },
+  {
+    id: 'onu-restart', step: 'إعادة تشغيل', kind: 'onu', devices: /^(?:ONU|ONT)\s+Huawei\b/i, change: true,
+    run: onuRestart
+  },
+  {
+    id: 'ont-ssid', step: 'اسم الشبكة', kind: 'ont', devices: /^ONT\s+Huawei\b/i, change: false,
+    run: function (env) { return ontRead(env, 'ssid'); }
+  },
+  {
+    id: 'ont-key', step: 'رمز الشبكة', kind: 'ont', devices: /^ONT\s+Huawei\b/i, change: false,
+    run: function (env) { return ontRead(env, 'key'); }
+  },
+  {
+    id: 'ont-uptime', step: 'مدة تشغيل الجهاز', kind: 'ont', devices: /^ONT\s+Huawei\b/i, change: false,
+    run: function (env) { return ontRead(env, 'uptime'); }
+  },
+  {
+    // The clock part of 'archer-time', as a step of its own for «تجهيز كامل».
+    id: 'archer-clock', step: 'ضبط الساعة', kind: 'router', devices: /^(?!time:).*archer\s*c(?:6|80)\b/i, change: true,
+    run: function (env) {
+      var old = onuOld(env); if (old) return old;
+      var given = {}; Object.keys(env).forEach(function (k) { given[k] = env[k]; }); given.want = 'clock';
+      return CODES.filter(function (c) { return c.id === 'archer-time'; })[0].run(given);
+    }
   },
   {
     id: 'tr069-check', step: 'فحص TR-069', kind: 'router', devices: /archer|c80|deco|tenda(?!\s*ac(?:8|19)\b)/i, change: false,
@@ -2339,9 +2709,9 @@ var CODES = [
         });
         if (found) Lab.log('ARCHER TIME page' + readable(found).slice(0, 5000));
       }
-      if (!/^(read|try|save|off)$/.test(want || '')) return no('اختر من قسم «وقت الاتصال».' + KEPT);
+      if (!/^(read|try|save|off|clock)$/.test(want || '')) return no('اختر من قسم «وقت الاتصال».' + KEPT);
 
-      Lab.progress('يقرأ قواعد الوقت');
+      Lab.progress(want === 'clock' ? 'يقرأ ساعة الراوتر' : 'يقرأ قواعد الوقت');
       var t = table();
       if (!t) return no('لم أستطع قراءة الرقابة الأبوية من الراوتر.' + KEPT);
       Lab.log('ARCHER TIME before ' + shape(t));
@@ -2412,6 +2782,12 @@ var CODES = [
       }
       function label(d) { return plain(d.name) || d.mac; }
 
+      // The step 'ضبط الساعة' alone: no rule is touched.
+      if (want === 'clock') {
+        if (time === null) return no('لم أستطع قراءة ساعة الراوتر.' + KEPT);
+        if (!late()) return { ok: true, value: 'ساعة الراوتر ' + clock(time) + ' صحيحة، فلم يلزم تغيير.' };
+        return fixClock() === 'done' ? { ok: true, value: note.trim() } : no('ساعة الراوتر ' + clock(time) + '، وساعة هاتفك ' + clock(phoneNow()) + '، ولم أستطع ضبطها. «وقت الاتصال» يحوّل الساعات وحده.' + (note || KEPT));
+      }
       if (want === 'read') {
         look();
         var list = [0, 1, 2, 3].filter(function (p) { return OURS.test(name(t, p)) && members(t, p).length; });
@@ -3482,6 +3858,18 @@ CODES.forEach(function (c) {
 });
 
 // Types still to be worked on, shown in «المطلوب».
+// The firmware of an Archer, "1.15.0 Build 250729", stands in block 0; it goes with the codes that every quick check runs.
+['archer-uptime', 'archer-update'].forEach(function (id) {
+  CODES.filter(function (c) { return c.id === id; }).forEach(function (c) {
+    var run = c.run;
+    c.run = function (env) {
+      var r = run(env);
+      try { r.firmware = (/^softVer\s+(.+?)\s*$/m.exec(Lab.c80('0|1,0,0')) || ['', ''])[1].replace(/%20/g, ' ').replace(/ Rel\..*$/, ''); } catch (e) { }
+      return r;
+    };
+  });
+});
+
 var TARGETS = ['Tenda RX2 Pro', 'TP-Link Archer C6', 'TP-Link Archer C80', 'TP-Link WR940N', 'TP-Link WR845N', 'TP-Link Deco', 'Tenda AC6', 'Tenda AC8', 'Tenda AC19', 'Tenda F3', 'Huawei WS5200', 'Xiaomi', 'Mercusys', 'MikroTik'];
 
 // What has been proven on the real devices, by type and step, with where the code is. It is kept here
@@ -3505,14 +3893,15 @@ var PROVEN = {
     'الدخول': 'منقول إلى شموسة', 'اسم الشبكة': 'منقول إلى شموسة', 'رمز الشبكة': 'منقول إلى شموسة', 'عدد المتصلين': 'منقول إلى شموسة',
     'مدة تشغيل الجهاز': 'منقول إلى شموسة', 'الحظر': 'منقول إلى شموسة',
     'إعادة تشغيل': 'منقول إلى شموسة', 'التحديث': 'منقول إلى شموسة',
-    'الإدارة عن بعد': 'المختبر فقط',
+    'الإدارة عن بعد': 'المختبر فقط', 'الربط بالسيرفر': 'المختبر فقط',
     'تغيير الاسم والرمز': 'منقول إلى شموسة'
   },
   'TP-Link Archer C80': {
     'الدخول': 'منقول إلى شموسة', 'اسم الشبكة': 'منقول إلى شموسة', 'رمز الشبكة': 'منقول إلى شموسة', 'عدد المتصلين': 'منقول إلى شموسة',
     'مدة تشغيل الجهاز': 'منقول إلى شموسة', 'الحظر': 'منقول إلى شموسة',
     'إعادة تشغيل': 'منقول إلى شموسة', 'التحديث': 'منقول إلى شموسة',
-    'الإدارة عن بعد': 'المختبر فقط'
+    'الإدارة عن بعد': 'المختبر فقط', 'الربط بالسيرفر': 'المختبر فقط',
+    'تغيير الاسم والرمز': 'منقول إلى شموسة'
   },
   'Tenda AC6': {
     'الدخول': 'المختبر فقط', 'اسم الشبكة': 'المختبر فقط', 'رمز الشبكة': 'المختبر فقط', 'عدد المتصلين': 'المختبر فقط',
@@ -3547,6 +3936,7 @@ var PROVEN = {
 
 // Models with the same programming: the card of "base" carries all their names, and "note" says which of
 // them the codes were really tried on. The others start with their own steps at zero until they are tried.
+// A family of ONUs or ONTs has kind: 'onu' or 'ont', and names that begin with "ONU " or "ONT ".
 var FAMILIES = [
   {
     name: 'TP-Link Archer C6 / C80', base: 'TP-Link Archer C6', like: 'Archer C6',
@@ -3598,3 +3988,12 @@ var SKIP = [
   { kind: 'router', devices: /wr940n/i, step: 'الإدارة عن بعد' },
   { kind: 'router', devices: /huawei/i, step: 'الإدارة عن بعد' }
 ];
+
+// Steps that never go to the subscribers' app, beside those that the lab knows itself.
+var LAB_ONLY = ['الإدارة عن بعد', 'الربط بالسيرفر', 'نوع الخدمة', 'عنوان الإنترنت', 'ضبط الساعة'];
+
+// What the main app reads from a Huawei ONU with the same code, and was seen working there (1 January 2027): it does
+// not wait for a proof in the lab. A reading that fails on another model is still shown as failed.
+var SHARED = ['الدخول', 'الإشارة', 'مدة الاتصال', 'العداد'].map(function (step) {
+  return { devices: /^(?:ONU|ONT)\s+Huawei\b/i, step: step, text: 'منقول من شموسة' };
+});
