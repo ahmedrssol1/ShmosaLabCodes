@@ -6,6 +6,7 @@
 // run returns {ok:true, value:'...'} or {ok:false, text:'why'}.
 // list(ENV), for a blocking code: the list to choose from, [{mac, name, ip, blocked}], without this phone.
 // ENV: host, user, password, device, address, port, server {url, user, password}, and in newer builds mac and want ('block', 'unblock'),
+// from and to (hours such as 08:00, for a code whose devices begin with "time:"; only in newer builds),
 // ssid and key (the new name and key of the Wi-Fi, with want 'change', 'verify' or 'restore').
 // A code whose step is 'فحص سريع' is the whole sign-in and quick check of its type; it returns the check's lines.
 // kind: 'router', 'onu' or 'ont' (only in newer builds; the device's name then begins with "ONT ").
@@ -14,7 +15,7 @@
 //      decoRaw(path, payload, plain) (whole answer; only in newer builds), onu(path, body), http(method, url, headers, body), time(seconds), log, sleep, secret, md5,
 //      keep(name, value), kept(name) (remembered on the phone for this router; only in newer builds),
 //      sha256, aesEncrypt(key, iv, text), aesDecrypt(key, iv, base64), progress.
-var CODES_VERSION = '79';
+var CODES_VERSION = '80';
 // Raised together with Codes.BUILD when the screens change, so an older app says that it needs a new build.
 var LAB_BUILD = 12;
 
@@ -875,7 +876,7 @@ function serverLink(env) {
   function no(text) { return { ok: false, text: text }; }
   if (!env.server) return no('تحتاج هذه الخطوة تطبيق مختبر أحدث. لم يتغير شيء.');
   var off = env.want === 'off', to = env.server;
-  if (!off && !/^https?:\/\/[^\s\/]+\S*$/i.test(to.url || '')) return no('اكتب رابط السيرفر مرة واحدة في «السيرفر» أسفل الصفحة. لم يتغير شيء.');
+  if (!off && !/^https?:\/\/[^\s\/]+\S*$/i.test(to.url || '')) return no('لم تكتب رابط السيرفر بعد، وهذا ليس عطلاً. إذا كان عندك سيرفر TR-069، فاكتب رابطه مرة واحدة في «السيرفر» أسفل الصفحة. لم يتغير شيء.');
   if (/tenda/i.test(env.device)) {
     var look = tr069(env);
     return no('الكتابة غير معروفة بعد لهذا الراوتر، فلم يتغير شيء. أرسل تقريره لأضيفها.\n' + (look.value || look.text));
@@ -2165,6 +2166,116 @@ var CODES = [
       if (has) return yes('الرقابة الأبوية');
       if (!read) return no('لم أستطع قراءة صفحات الراوتر.');
       return found ? no('تذكر صفحاته الرقابة الأبوية، ولم أعرف بعد أين يحفظها. أرسل تقرير الراوتر كاملاً.') : none();
+    }
+  },
+  {
+    // Hours of internet for one device, kept by the RX2 Pro itself (its page parent-controls.js, parentControlList), so
+    // that they hold while the phone is away. Outside the hours the device is cut off. Only rules with our name are
+    // ever changed. Its devices begin with "time:", which only builds with the box for the hours ask for.
+    id: 'rx2-time', step: 'وقت الاتصال', kind: 'router', devices: /^time:tenda\s*rx2/i, change: true,
+    run: function (env) {
+      var KEPT = ' لم يتغير شيء.', want = env.want, MODULE = 'parentControlList', OURS = /^Shmosa [0-9A-F]{6}$/;
+      function no(text) { return { ok: false, text: text }; }
+      function norm(m) { return String(m || '').toUpperCase().replace(/-/g, ':'); }
+      function yes(v) { return v === true || Number(v) === 1; }
+      function two(n) { return ('0' + n).slice(-2); }
+      function clock(min) { min = (min + 1440) % 1440; return two(Math.floor(min / 60)) + ':' + two(min % 60); }
+      // The first question after another sign-in can be answered with the sign-in page.
+      function ask(module) {
+        for (var i = 0, last; i < 3; i++) {
+          if (i) Lab.sleep(1500);
+          try { return Lab.tenda(module)[module]; } catch (e) { last = e; }
+        }
+        throw last;
+      }
+      function get(path) { var a = Lab.http('GET', 'http://' + env.host + path, { 'Referer': 'http://' + env.host + '/' }); return Number(a.code) === 200 ? a.body || '' : ''; }
+      // 8:00 and Arabic digits are what people type.
+      function hour(t) {
+        t = String(t || '').trim().replace(/[\u0660-\u0669]/g, function (c) { return c.charCodeAt(0) - 0x660; }).replace(/[\u06F0-\u06F9]/g, function (c) { return c.charCodeAt(0) - 0x6F0; });
+        return /^\d:/.test(t) ? '0' + t : t;
+      }
+      function macs(r) { return (r.deviceList || []).map(function (d) { return norm(d.mac); }); }
+      function mine(r, mac) { return OURS.test(r.groupName || '') && macs(r).length === 1 && (!mac || macs(r)[0] === mac); }
+      function hours(r) { return (r.allowDateList || []).filter(function (x) { return yes(x.accessEn); }).map(function (x) { return String(x.accessTime); }).join('، '); }
+      function who(r) { var d = (r.deviceList || [])[0] || {}; return d.hostname || norm(d.mac); }
+      if (!/^(read|try|save|off)$/.test(want || '')) return no('اختر من قسم «وقت الاتصال».' + KEPT);
+
+      Lab.progress('يقرأ قواعد الوقت');
+      var rules = ask(MODULE);
+      if (!Array.isArray(rules)) return no('لم أستطع قراءة قواعد الوقت من الراوتر.' + KEPT);
+      var time = null, raw = '';
+      try { raw = String((ask('systemTime') || {}).time || ''); } catch (e) { }
+      var hm = /(\d{1,2}):(\d{2})(?::\d{2})?/.exec(raw), phone = new Date(), mobile = phone.getHours() * 60 + phone.getMinutes();
+      if (hm) time = Number(hm[1]) * 60 + Number(hm[2]);
+      Lab.log('RX2 TIME rules ' + rules.length + ', router clock ' + raw + ', phone ' + clock(mobile));
+      var gap = time === null ? 0 : Math.min((time - mobile + 1440) % 1440, (mobile - time + 1440) % 1440);
+      var note = time === null ? '\nلم أقرأ ساعة الراوتر، فتأكد منها من صفحته.' : gap > 3 ? '\nتنبيه: ساعة الراوتر ' + clock(time) + ' وساعة هاتفك ' + clock(mobile) + '. الراوتر يعمل بساعته هو، فصحّحها من صفحته.' : '';
+      if (want === 'read') {
+        var ours = rules.filter(function (r) { return mine(r); });
+        return { ok: true, value: (ours.length ? ours.map(function (r) { return who(r) + ': الإنترنت ' + hours(r) + (yes(r.controlEn) && yes(r.timeEn) ? '' : ' (متوقف)'); }).join('\n') : 'لا يوجد وقت محدد لأي جهاز.') +
+          (rules.length > ours.length ? '\nقواعد أخرى أضفتها من صفحة الراوتر: ' + (rules.length - ours.length) : '') + (time === null ? '' : '\nساعة الراوتر: ' + clock(time)) + note };
+      }
+      var mac = norm(env.mac);
+      if (!/^([0-9A-F]{2}:){5}[0-9A-F]{2}$/.test(mac)) return no('اختر جهازاً أولاً.' + KEPT);
+      var old = rules.filter(function (r) { return mine(r, mac); })[0];
+      if (want === 'off' && !old) return { ok: true, value: 'لا يوجد وقت أضافه المختبر لهذا الجهاز.' + KEPT };
+      if (want !== 'off' && rules.some(function (r) { return r !== old && macs(r).indexOf(mac) >= 0; })) return no('هذا الجهاز داخل قاعدة أضفتها من صفحة الراوتر، فلن أغيّرها.' + KEPT);
+
+      // How its own page sends the rules: the whole list, or one rule with what is done to it.
+      var page = get('/js/parent-controls.js').replace(/\s+/g, ' '), at = page.indexOf('$postModule({' + MODULE + ':');
+      Lab.log('RX2 TIME save: ' + readable(page.slice(Math.max(0, at - 1100), at + 160)));
+      if (at < 0 || !/accessTime:"\d\d:\d\d-\d\d:\d\d"/.test(page) || !/accessDate:"1{7}"/.test(page) || !/\{operateType:\w+,list:\[\w+\]\}/.test(page.slice(Math.max(0, at - 1100), at))) return no('طريقة الحفظ في صفحة الراوتر مختلفة عن المعروفة، فلم أرسل شيئاً. أرسل تقرير هذه المحاولة.' + KEPT);
+      var config = get('/js/libs/macro_config.js') || get('/js/macro_config.js');
+      if (!/CONFIG_/.test(config)) return no('لم أستطع قراءة نوع نسخة الراوتر، فلم أرسل شيئاً. أرسل تقرير هذه المحاولة.' + KEPT);
+      var single = /CONFIG_WEB_PROD_BUSINESS["']?\]?\s*[=:]\s*["']y["']/.test(config);
+      var rest = rules.filter(function (r) { return r !== old; }), rule = null;
+      if (want !== 'off') {
+        var from = hour(env.from), to = hour(env.to);
+        if (want === 'try') {
+          // Cut off now; the allowed hours begin in three minutes by the router's own clock, and it opens by itself.
+          var base = time === null ? mobile : time;
+          from = clock(base + 3);
+          to = clock(base - 1);
+        }
+        if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(from) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(to) || from === to) return no('اكتب الوقت هكذا: من 08:00 إلى 23:00.' + KEPT);
+        var device = null;
+        (ask('deviceList') || []).forEach(function (n) { ['onlineList', 'guestList'].forEach(function (k) { (n[k] || []).forEach(function (d) { if (norm(d.mac) === mac) device = d; }); }); });
+        if (!device && old) device = old.deviceList[0];
+        if (!device) return no('لم يعد هذا الجهاز متصلاً. حدّث القائمة ثم أعد المحاولة.' + KEPT);
+        rule = {
+          groupName: 'Shmosa ' + mac.replace(/:/g, '').slice(-6), controlEn: true, deviceList: [{ mac: mac, hostname: device.hostname || '', manufacturer: device.manufacturer || '' }],
+          timeEn: true, allowDateList: [{ accessTime: from + '-' + to, accessDate: '1111111', accessEn: true }], urlEn: false, urlFilterMode: 'forbid', urlList: ['']
+        };
+        if (old && old.id !== undefined) rule.id = old.id;
+      }
+      var body = rule ? rest.concat([rule]) : rest;
+      if (single) {
+        var one = JSON.parse(JSON.stringify(rule || old));
+        one.timeEn = yes(one.timeEn) ? 1 : 0; one.urlEn = yes(one.urlEn) ? 1 : 0;
+        (one.allowDateList || []).forEach(function (x) { x.accessEn = yes(x.accessEn) ? 1 : 0; });
+        body = { operateType: !rule ? 'del' : old ? 'set' : 'add', list: [one] };
+      }
+      Lab.progress(rule ? 'يحفظ الوقت في الراوتر' : 'يلغي الوقت');
+      // Sent once; what counts is what the router says afterwards.
+      var said = '';
+      try { said = String(Lab.tendaSet(MODULE, body)); } catch (e) { said = String(e.message).slice(0, 80); }
+      function done(list) {
+        var r = list.filter(function (x) { return mine(x, mac); })[0];
+        return rule ? !!r && yes(r.timeEn) && yes(r.controlEn) && hours(r) === rule.allowDateList[0].accessTime : !r;
+      }
+      var now = null;
+      for (var i = 0; i < 5; i++) {
+        Lab.sleep(2000);
+        try { var seen = ask(MODULE); if (Array.isArray(seen)) now = seen; } catch (e) { }
+        if (now && done(now)) break;
+      }
+      Lab.log('RX2 TIME ' + want + ' ' + (single ? body.operateType : 'whole list') + ' -> ' + said + ', rules now ' + JSON.stringify(now, function (k, v) { return v && typeof v !== 'object' && /name|mac|url|manufacturer/i.test(k) ? '*' : v; }));
+      if (!now) return no('أُرسل الأمر (' + said + ')، ولم أستطع القراءة بعده. اضغط «قراءة» بعد دقيقة.');
+      if (!done(now)) return no('لم يؤكد الراوتر ' + (rule ? 'حفظ الوقت' : 'إلغاء الوقت') + ' (' + said + '). أرسل تقرير هذه المحاولة.');
+      if (now.filter(function (r) { return !mine(r, mac); }).length !== rest.length) note += '\nتنبيه: تغيّر عدد القواعد الأخرى في الراوتر. راجعها من صفحته.';
+      if (!rule) return { ok: true, value: 'أُلغي الوقت عن ' + who(old) + '، وقرأت ذلك من الراوتر.' + note };
+      if (want === 'try') return { ok: true, value: 'بدأت التجربة على ' + who(rule) + '. يجب أن ينقطع عنه الإنترنت الآن، ويعود وحده الساعة ' + from + (time === null ? '' : ' بساعة الراوتر') + '. يمكنك إغلاق التطبيق أو إطفاء واي فاي هاتفك.\nبعد أن يعود، اضغط «إلغاء الوقت»، وإلا ينقطع هذه الدقائق كل يوم.' + (old ? '\nالوقت الذي كان محفوظاً له: ' + hours(old) + '. احفظه من جديد بعد التجربة.' : '') + note };
+      return { ok: true, value: 'حُفظ الوقت في الراوتر: إنترنت ' + who(rule) + ' يعمل من ' + from + ' إلى ' + to + ' كل يوم، وينقطع خارجه. قرأت ذلك من الراوتر.' + note };
     }
   },
   {
