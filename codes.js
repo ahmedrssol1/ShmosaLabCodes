@@ -14,7 +14,7 @@
 //      decoRaw(path, payload, plain) (whole answer; only in newer builds), onu(path, body), http(method, url, headers, body), time(seconds), log, sleep, secret, md5,
 //      keep(name, value), kept(name) (remembered on the phone for this router; only in newer builds),
 //      sha256, aesEncrypt(key, iv, text), aesDecrypt(key, iv, base64), progress.
-var CODES_VERSION = '71';
+var CODES_VERSION = '72';
 // Raised together with Codes.BUILD when the screens change, so an older app says that it needs a new build.
 var LAB_BUILD = 12;
 
@@ -1683,7 +1683,7 @@ var CODES = [
         if (seen && sign(seen.wifiSSID, seen.wifiPwd) === sign(ssid, key)) return { ok: true, value: 'تغيّر الاسم إلى «' + ssid + '» مع الرمز الجديد، وقرأت ذلك من الراوتر بعد الحفظ.' };
       }
       var next = ' اتصل الآن بشبكة «' + ssid + '» بالرمز ' + (want === 'restore' ? 'القديم' : 'الجديد') + '، ثم اضغط «تأكيد التغيير».';
-      if (lost) return no('أُرسل التغيير وانقطع الاتصال قبل وصول الرد، فقد يكون تغيّر.' + next + ' إذا لم تظهر الشبكة، فابحث عن الاسم السابق.');
+      if (lost) return no('أُرسل، بانتظار التأكيد: انقطع الواي فاي قبل وصول الرد، وهذا طبيعي.' + next + ' إذا لم تظهر الشبكة، فابحث عن الاسم السابق.');
       if (!out) return no('قبل الراوتر الأمر، لكن الاسم والرمز لم يتغيرا بعد عند القراءة. انتظر دقيقة ثم اضغط «تأكيد التغيير».');
       return { ok: true, value: 'قبل الراوتر التغيير، وانقطع الواي فاي كما هو متوقع.' + next };
     }
