@@ -15,7 +15,7 @@
 //      decoRaw(path, payload, plain) (whole answer; only in newer builds), onu(path, body), http(method, url, headers, body), time(seconds), log, sleep, secret, md5,
 //      keep(name, value), kept(name) (remembered on the phone for this router; only in newer builds),
 //      sha256, aesEncrypt(key, iv, text), aesDecrypt(key, iv, base64), progress.
-var CODES_VERSION = '83';
+var CODES_VERSION = '84';
 // Raised together with Codes.BUILD when the screens change, so an older app says that it needs a new build.
 var LAB_BUILD = 13;
 
@@ -2374,62 +2374,41 @@ var CODES = [
       Lab.log('ARCHER TIME router clock ' + (time === null ? 'unknown' : clock(time)) + ', phone ' + clock(phoneNow()) + ', zone ' + zones.map(function (z) { return z.block + ' ' + z.field + '=' + z.value; }).join(' ; ') + ', names ' + blocks.map(function (c) { return c[0]; }).join(' '));
       var mobile = phoneNow(), note = '';
       function late() { return time !== null && Math.abs(ahead(time)) > 3; }
-      function remark() { return time === null ? '\nلم أقرأ ساعة الراوتر، فتأكد من صفحته أنها صحيحة، لأنه يعمل بها.' : late() ? '\nتنبيه: ساعة الراوتر ' + clock(time) + ' وساعة هاتفك ' + clock(phoneNow()) + '. الراوتر يعمل بساعته هو، فصحّحها من صفحته.' : ''; }
+      // The hours are kept by the router's clock and always shown by the phone's.
+      function shift() { if (!late()) return 0; var d = ahead(time), q = Math.round(d / 30) * 30; return Math.abs(d - q) <= 3 ? q : d; }
+      function hoursHere(x, p) { var d = shift(); return clock(Number(x.f['workdayBedTimeEnd ' + p]) + d) + '-' + clock(Number(x.f['workdayBedTimeBegin ' + p]) + d); }
+      function remark() { return time === null ? '\nلم أقرأ ساعة الراوتر، فتأكد من صفحته أنها صحيحة، لأنه يعمل بها.' : ''; }
 
-      // The router's clock comes from the internet, so a difference of whole or half hours is its time zone. It is changed only
-      // when the way the zone is written is certain: an offset in words (GMT+03:00), a number that already equals the offset,
-      // or the list of zones in the router's own scripts, in which the present value must stand for the present offset.
+      // The router's clock comes from the internet, so a difference of whole or half hours is its time zone. How its number
+      // is meant (minutes, hours or seconds; an Archer C6 shows 0 for GMT) is found by trying: a value stays only when the
+      // router's clock then agrees with the phone, otherwise the old one goes back.
       function fixClock() {
-        var off = ahead(time), step = Math.round(off / 30) * 30, wanted = -new Date().getTimezoneOffset(), present = wanted - step;
-        if (!step || Math.abs(off - step) > 3) { Lab.log('ARCHER TIME zone: the difference is not a time zone'); return ''; }
+        var d = ahead(time), step = Math.round(d / 30) * 30, wanted = -new Date().getTimezoneOffset(), present = wanted - step, z = zones[0], next = [];
+        if (!step || Math.abs(d - step) > 3 || zones.length !== 1) return '';
         if (present < -720) present += 1440; else if (present > 840) present -= 1440;
         function sign(min, sep) { var q = Math.abs(min); return (min < 0 ? '-' : '+') + two(Math.floor(q / 60)) + sep + two(q % 60); }
-        function offsetOf(x) { var g = /(?:GMT|UTC)?\s*([+-])(\d{1,2})(?::?(\d{2}))?/i.exec(x); return g ? (g[1] === '-' ? -1 : 1) * (Number(g[2]) * 60 + Number(g[3] || 0)) : /\b(?:GMT|UTC)\b/i.test(x) ? 0 : null; }
-        var next = null, z = zones[0], how = '';
-        if (zones.length === 1) {
-          var words = /^((?:GMT|UTC)?)([+-])(\d{2})(:?)(\d{2})$/i.exec(z.value);
-          if (words && offsetOf(z.value) === present) { next = words[1] + sign(wanted, words[4]); how = 'words'; }
-          else if (/^-?\d+$/.test(z.value) && Number(z.value) !== 0 && Number(z.value) === present) { next = String(wanted); how = 'minutes'; }
-        }
-        if (next === null) {
-          var seen = {}, todo = [], list = {}, pages = '';
-          ['/', '/js/su/frame1.js', '/js/su/frame2.js', '/js/app/url.js'].forEach(function (x) {
-            (get(x).match(/["'][\w.\/-]*(?:time|sntp|system|modules\/|\.js)[\w.\/-]*["']/gi) || []).forEach(function (w) { w = w.slice(1, -1); if (!seen[w]) { seen[w] = 1; todo.push(w); } });
-          });
-          Lab.log('ARCHER TIME zone paths ' + todo.join(' ').slice(0, 2000));
-          todo = todo.filter(function (w) { return /time|sntp|const|config/i.test(w); }).slice(0, 8);
-          [script].concat(todo.map(function (w) { var q = (w[0] === '/' ? '' : '/') + w; return get(q) || get(q + '.js') || get('/js' + q + '.js'); })).forEach(function (code, i) {
-            (code.match(/\{[^{}]{0,300}\}/g) || []).forEach(function (o) {
-              var v = /\bvalue["']?\s*:\s*["']?(-?[\w.+:]+)["']?/.exec(o), o1 = v && offsetOf(o.replace(v[0], ''));
-              if (v && /GMT|UTC/i.test(o) && o1 !== null) list[v[1]] = { offset: o1, text: o };
-            });
-            var k = code.search(/Baghdad|GMT\s*\+0?3|time_?zone/i);
-            if (k >= 0) pages += ' [' + (i ? todo[i - 1] : 'frame2') + '] ' + code.slice(Math.max(0, k - 500), k + 1500);
-          });
-          Lab.log('ARCHER TIME zone list ' + Object.keys(list).length + readable(pages).slice(0, 5000));
-          if (zones.length === 1 && list[z.value] && list[z.value].offset === present) {
-            var fit = Object.keys(list).filter(function (v) { return list[v].offset === wanted; });
-            next = fit.filter(function (v) { return /Baghdad/i.test(list[v].text); })[0] || fit[0] || null;
-            how = 'list';
-          }
-        }
-        if (next === null) return 'unknown';
+        var words = /^((?:GMT|UTC)?)([+-])(\d{2})(:?)(\d{2})$/i.exec(z.value);
+        if (words) { if (words[2] + words[3] + words[5] === sign(present, '') || (present === 0 && /^0000$/.test(words[3] + words[5]))) next = [words[1] + sign(wanted, words[4])]; }
+        else if (/^-?\d+$/.test(z.value)) next = [1, 1 / 60, 60].filter(function (u) { return Number(z.value) === present * u; }).map(function (u) { return wanted * u; }).filter(function (v) { return v === Math.round(v); }).map(String);
+        next = next.filter(function (v) { return v !== z.value; });
         function zone() { var x = new RegExp('^' + z.field + ' (.+?)\\s*$', 'm').exec(Lab.c80(z.block)); return x ? x[1] : ''; }
         function write(v) { try { return Lab.c80('id ' + z.block + '\r\n' + z.field + ' ' + v, 'code=1&asyn=0').trim().slice(0, 5); } catch (e) { return String(e.message).slice(0, 60); } }
-        Lab.progress('يصحح ساعة الراوتر');
-        var was = time, answer = write(next), i;
-        for (i = 0; i < 6; i++) {
-          Lab.sleep(2000);
-          try { var t1 = hourIn(Lab.c80(source + '|1,0,0')); if (t1 !== null) time = t1; } catch (e) { }
-          if (!late()) break;
+        function look() { try { var t1 = hourIn(Lab.c80(source + '|1,0,0')); if (t1 !== null) time = t1; } catch (e) { } return !late(); }
+        var was = time;
+        for (var n = 0; n < next.length; n++) {
+          Lab.progress('يضبط ساعة الراوتر');
+          var answer = write(next[n]), good = false;
+          for (var i = 0; i < 4 && !good && answer === '00000'; i++) { Lab.sleep(2000); good = look(); }
+          Lab.log('ARCHER TIME zone ' + z.value + ' -> ' + next[n] + ': ' + answer + ', clock ' + clock(time));
+          if (good) { note = '\nضبطت ساعة الراوتر من ' + clock(was) + ' إلى ' + clock(time) + '، وقرأت ذلك منه.'; return 'done'; }
         }
-        Lab.log('ARCHER TIME zone ' + how + ' ' + z.value + ' -> ' + next + ': ' + answer + ', clock ' + clock(time));
-        if (!late() && zone() === next) { note = '\nصحّحت ساعة الراوتر من ' + clock(was) + ' إلى ' + clock(time) + '، وقرأت ذلك منه.'; return 'done'; }
-        // Not what was expected: the old zone goes back.
+        if (!next.length) { Lab.log('ARCHER TIME zone not understood'); return ''; }
         Lab.log('ARCHER TIME zone back: ' + write(z.value));
-        Lab.sleep(2000);
-        try { var t2 = hourIn(Lab.c80(source + '|1,0,0')); if (t2 !== null) time = t2; } catch (e) { }
-        return zone() === z.value ? 'refused' : 'unsure';
+        for (var k = 0; k < 3; k++) { Lab.sleep(2000); look(); if (time === was || Math.abs((time - was + 1440) % 1440) <= 2) break; }
+        var left = '';
+        try { left = zone(); } catch (e) { }
+        if (left !== z.value) note = '\nتنبيه: لم أتأكد من رجوع منطقة الراوتر الزمنية كما كانت. راجع إعدادات الوقت في صفحته.';
+        return 'back';
       }
       function label(d) { return plain(d.name) || d.mac; }
 
@@ -2437,12 +2416,12 @@ var CODES = [
         look();
         var list = [0, 1, 2, 3].filter(function (p) { return OURS.test(name(t, p)) && members(t, p).length; });
         var others = [0, 1, 2, 3].filter(function (p) { return name(t, p) && !/^Shmosa(T\d{8})?$/.test(name(t, p)); }).length;
-        return { ok: true, value: (list.length ? list.map(function (p) { return members(t, p).map(label).join('، ') + ': الإنترنت ' + hours(t, p) + (works(t, p) ? '' : ' (متوقف)'); }).join('\n') : 'لا يوجد وقت محدد لأي جهاز.') +
-          (others ? '\nقواعد أخرى أضفتها من صفحة الراوتر: ' + others : '') + (time === null ? '' : '\nساعة الراوتر: ' + clock(time)) + remark() };
+        return { ok: true, value: (list.length ? list.map(function (p) { return members(t, p).map(label).join('، ') + ': الإنترنت ' + hoursHere(t, p) + (works(t, p) ? '' : ' (متوقف)'); }).join('\n') : 'لا يوجد وقت محدد لأي جهاز.') +
+          (others ? '\nقواعد أخرى أضفتها من صفحة الراوتر: ' + others : '') + (time === null ? '' : '\nساعة الراوتر: ' + clock(time) + (late() ? '، والأوقات هنا بتوقيت هاتفك' : '')) + remark() };
       }
       var mac = norm(env.mac);
       if (!/^([0-9A-F]{2}:){5}[0-9A-F]{2}$/.test(mac)) return no('اختر جهازاً أولاً.' + KEPT);
-      var at = profileOf(t, mac), old = at !== undefined && OURS.test(name(t, at)) ? { hours: hours(t, at), begin: Number(t.f['workdayBedTimeBegin ' + at]), end: Number(t.f['workdayBedTimeEnd ' + at]), device: t.devices.filter(function (d) { return d.mac === mac; })[0] } : null;
+      var at = profileOf(t, mac), old = at !== undefined && OURS.test(name(t, at)) ? { begin: Number(t.f['workdayBedTimeBegin ' + at]), end: Number(t.f['workdayBedTimeEnd ' + at]), device: t.devices.filter(function (d) { return d.mac === mac; })[0] } : null;
       if (want === 'off' && !old) return { ok: true, value: 'لا يوجد وقت أضافه المختبر لهذا الجهاز.' + KEPT };
       if (at !== undefined && !old) return no((name(t, at) === 'Shmosa' ? 'هذا الجهاز محظور الآن. ألغِ حظره أولاً، ثم حدّد الوقت.' : 'هذا الجهاز داخل قاعدة أضفتها من صفحة الراوتر، فلن أغيّرها.') + KEPT);
       if (want !== 'off' && t.on === '0' && [0, 1, 2, 3].some(function (p) { return name(t, p) && !OURS.test(name(t, p)) && members(t, p).length; })) return no('الرقابة الأبوية مطفأة في الراوتر وفيها قواعد محفوظة، وتشغيلها يشغّل تلك القواعد أيضاً. راجعها من صفحة الراوتر أولاً.' + KEPT);
@@ -2452,14 +2431,15 @@ var CODES = [
       if (want !== 'off') {
         from = hourOf(env.from); to = hourOf(env.to);
         if (want === 'save' && (!/^([01]\d|2[0-3]):[0-5]\d$/.test(from) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(to) || from === to)) return no('اكتب الوقت هكذا: من 08:00 إلى 23:00.' + KEPT);
-        if (late()) {
-          var fixed = fixClock();
-          // With a wrong clock the hours would be wrong every day; a trial goes by the router's clock and is not.
-          if (late() && want === 'save') return no('ساعة الراوتر ' + clock(time) + ' وساعة هاتفك ' + clock(phoneNow()) + '، فسيعمل الوقت في ساعات خاطئة. لم أحفظ الوقت.' +
-            (fixed === 'unsure' ? ' حاولت تصحيحها ولم أتأكد من رجوع المنطقة القديمة. افتح إعدادات الوقت في صفحة الراوتر وراجعها.' : ' اختر منطقتك الزمنية (بغداد GMT+03:00) من إعدادات الوقت في صفحة الراوتر، أو أرسل تقرير هذه المحاولة لأضيف التصحيح.'));
-          mobile = phoneNow();
+        if (late()) fixClock();
+        mobile = phoneNow();
+        // Where the clock could not be set, the router gets the hours by its own clock, so that they fall where they should.
+        var by = shift(), shown = [from, to];
+        if (by && want === 'save') {
+          from = clock(minutes(from) - by); to = clock(minutes(to) - by);
+          note = '\nساعة الراوتر ' + clock(time) + '، فحوّلت الوقت وحدي ليعمل بتوقيت هاتفك.' + note;
         }
-        if (!note) note = remark();
+        note = note || remark();
         if (want === 'try') {
           // Cut off since a minute ago; the router gives it back in three minutes by itself.
           var base = time === null ? mobile : time;
@@ -2474,7 +2454,7 @@ var CODES = [
         }
         if (!device) return no('لم يعد هذا الجهاز متصلاً. حدّث القائمة ثم أعد المحاولة.' + KEPT);
         if (t.devices.length >= 32) return no('قائمة الأجهزة في الراوتر ممتلئة (32).' + KEPT);
-        var title = 'ShmosaT' + (from + to).replace(/:/g, '');
+        var before = old && hoursHere(t, at), title = 'ShmosaT' + (from + to).replace(/:/g, '');
         function first(ok) { return [0, 1, 2, 3].filter(ok)[0]; }
         p = first(function (x) { return name(t, x) === title; });
         if (p === undefined) p = first(function (x) { return OURS.test(name(t, x)) && !members(t, x).length; });
@@ -2512,10 +2492,10 @@ var CODES = [
       if (want === 'off') {
         // A trial cuts for four minutes; taken back before its end, it has not shown that the router gives the internet back.
         var now1 = time === null ? mobile : time, trial = (old.end - old.begin + 1440) % 1440 === 4, early = trial && (now1 - old.begin + 1440) % 1440 < 4;
-        return { ok: true, value: 'أُلغي الوقت عن ' + label(old.device) + '، وقرأت ذلك من الراوتر.' + (early ? '\nألغيت التجربة قبل نهايتها (كانت تنتهي الساعة ' + clock(old.end) + ' بساعة الراوتر)، فلا نعرف هل يعود الإنترنت وحده. أعدها وانتظر حتى يعود، ثم اضغط «إلغاء الوقت».' : '') };
+        return { ok: true, value: 'أُلغي الوقت عن ' + label(old.device) + '، وقرأت ذلك من الراوتر.' + (early ? '\nألغيت التجربة قبل نهايتها (كانت تنتهي الساعة ' + clock(old.end + shift()) + ')، فلا نعرف هل يعود الإنترنت وحده. أعدها وانتظر حتى يعود، ثم اضغط «إلغاء الوقت».' : '') };
       }
-      if (want === 'try') return { ok: true, value: 'بدأت التجربة على ' + label(device) + '. يجب أن ينقطع عنه الإنترنت الآن، ويعود وحده الساعة ' + from + (time === null ? '' : ' بساعة الراوتر') + '. يمكنك إغلاق التطبيق أو إطفاء واي فاي هاتفك.\nبعد أن يعود، اضغط «إلغاء الوقت»، وإلا ينقطع هذه الدقائق كل يوم.' + (old ? '\nالوقت الذي كان محفوظاً له: ' + old.hours + '. احفظه من جديد بعد التجربة.' : '') + note };
-      return { ok: true, value: 'حُفظ الوقت في الراوتر: إنترنت ' + label(device) + ' يعمل من ' + from + ' إلى ' + to + ' كل يوم، وينقطع خارجه. قرأت ذلك من الراوتر.' + note };
+      if (want === 'try') return { ok: true, value: 'بدأت التجربة على ' + label(device) + '. يجب أن ينقطع عنه الإنترنت الآن، ويعود وحده الساعة ' + clock(minutes(from) + by) + '. يمكنك إغلاق التطبيق أو إطفاء واي فاي هاتفك.\nبعد أن يعود، اضغط «إلغاء الوقت»، وإلا ينقطع هذه الدقائق كل يوم.' + (before ? '\nالوقت الذي كان محفوظاً له: ' + before + '. احفظه من جديد بعد التجربة.' : '') + note };
+      return { ok: true, value: 'حُفظ الوقت في الراوتر: إنترنت ' + label(device) + ' يعمل من ' + shown[0] + ' إلى ' + shown[1] + ' كل يوم، وينقطع خارجه. قرأت ذلك من الراوتر.' + note };
     }
   },
   {
@@ -3525,7 +3505,8 @@ var PROVEN = {
     'الدخول': 'منقول إلى شموسة', 'اسم الشبكة': 'منقول إلى شموسة', 'رمز الشبكة': 'منقول إلى شموسة', 'عدد المتصلين': 'منقول إلى شموسة',
     'مدة تشغيل الجهاز': 'منقول إلى شموسة', 'الحظر': 'منقول إلى شموسة',
     'إعادة تشغيل': 'منقول إلى شموسة', 'التحديث': 'منقول إلى شموسة',
-    'الإدارة عن بعد': 'المختبر فقط'
+    'الإدارة عن بعد': 'المختبر فقط',
+    'تغيير الاسم والرمز': 'منقول إلى شموسة'
   },
   'TP-Link Archer C80': {
     'الدخول': 'منقول إلى شموسة', 'اسم الشبكة': 'منقول إلى شموسة', 'رمز الشبكة': 'منقول إلى شموسة', 'عدد المتصلين': 'منقول إلى شموسة',
@@ -3535,23 +3516,28 @@ var PROVEN = {
   },
   'Tenda AC6': {
     'الدخول': 'المختبر فقط', 'اسم الشبكة': 'المختبر فقط', 'رمز الشبكة': 'المختبر فقط', 'عدد المتصلين': 'المختبر فقط',
-    'الحظر': 'المختبر فقط', 'إعادة تشغيل': 'المختبر فقط', 'الإدارة عن بعد': 'المختبر فقط'
+    'الحظر': 'المختبر فقط', 'إعادة تشغيل': 'المختبر فقط', 'الإدارة عن بعد': 'المختبر فقط',
+    'تغيير الاسم والرمز': 'المختبر فقط'
   },
   'Tenda AC8': {
     'الدخول': 'المختبر فقط', 'اسم الشبكة': 'المختبر فقط', 'رمز الشبكة': 'المختبر فقط', 'عدد المتصلين': 'المختبر فقط',
-    'الحظر': 'المختبر فقط', 'إعادة تشغيل': 'المختبر فقط', 'الإدارة عن بعد': 'المختبر فقط'
+    'الحظر': 'المختبر فقط', 'إعادة تشغيل': 'المختبر فقط', 'الإدارة عن بعد': 'المختبر فقط',
+    'تغيير الاسم والرمز': 'المختبر فقط'
   },
   'Tenda F3': {
     'الدخول': 'المختبر فقط', 'اسم الشبكة': 'المختبر فقط', 'رمز الشبكة': 'المختبر فقط', 'عدد المتصلين': 'المختبر فقط',
-    'الحظر': 'المختبر فقط', 'إعادة تشغيل': 'المختبر فقط', 'الإدارة عن بعد': 'المختبر فقط'
+    'الحظر': 'المختبر فقط', 'إعادة تشغيل': 'المختبر فقط', 'الإدارة عن بعد': 'المختبر فقط',
+    'تغيير الاسم والرمز': 'المختبر فقط'
   },
   'Tenda AC19': {
     'الدخول': 'المختبر فقط', 'اسم الشبكة': 'المختبر فقط', 'رمز الشبكة': 'المختبر فقط', 'عدد المتصلين': 'المختبر فقط',
-    'مدة تشغيل الجهاز': 'المختبر فقط', 'الحظر': 'المختبر فقط', 'إعادة تشغيل': 'المختبر فقط', 'الإدارة عن بعد': 'المختبر فقط'
+    'مدة تشغيل الجهاز': 'المختبر فقط', 'الحظر': 'المختبر فقط', 'إعادة تشغيل': 'المختبر فقط', 'الإدارة عن بعد': 'المختبر فقط',
+    'تغيير الاسم والرمز': 'المختبر فقط'
   },
   'TP-Link WR845N': {
     'الدخول': 'المختبر فقط', 'اسم الشبكة': 'المختبر فقط', 'رمز الشبكة': 'المختبر فقط', 'عدد المتصلين': 'المختبر فقط',
-    'مدة تشغيل الجهاز': 'المختبر فقط', 'الحظر': 'المختبر فقط', 'إعادة تشغيل': 'المختبر فقط', 'الإدارة عن بعد': 'المختبر فقط'
+    'مدة تشغيل الجهاز': 'المختبر فقط', 'الحظر': 'المختبر فقط', 'إعادة تشغيل': 'المختبر فقط', 'الإدارة عن بعد': 'المختبر فقط',
+    'تغيير الاسم والرمز': 'المختبر فقط'
   },
   'TP-Link WR940N': {
     'الدخول': 'منقول إلى شموسة', 'اسم الشبكة': 'منقول إلى شموسة', 'رمز الشبكة': 'منقول إلى شموسة', 'عدد المتصلين': 'منقول إلى شموسة',
@@ -3606,6 +3592,8 @@ var SKIP = [
   // Only by its own button, never in a quick check.
   { kind: 'router', devices: /tenda/i, step: 'أوامر تيندا القديم' },
   { kind: 'router', devices: /deco/i, step: 'مدة تشغيل الجهاز' },
+  // A Deco keeps hours for a device in TP-Link's own app only; its page has none.
+  { kind: 'router', devices: /deco/i, step: 'وقت الاتصال' },
   { kind: 'router', devices: /wr940n/i, step: 'التحديث' },
   { kind: 'router', devices: /wr940n/i, step: 'الإدارة عن بعد' },
   { kind: 'router', devices: /huawei/i, step: 'الإدارة عن بعد' }
