@@ -14,7 +14,7 @@
 //      decoRaw(path, payload, plain) (whole answer; only in newer builds), onu(path, body), http(method, url, headers, body), time(seconds), log, sleep, secret, md5,
 //      keep(name, value), kept(name) (remembered on the phone for this router; only in newer builds),
 //      sha256, aesEncrypt(key, iv, text), aesDecrypt(key, iv, base64), progress.
-var CODES_VERSION = '72';
+var CODES_VERSION = '73';
 // Raised together with Codes.BUILD when the screens change, so an older app says that it needs a new build.
 var LAB_BUILD = 12;
 
@@ -1689,6 +1689,117 @@ var CODES = [
     }
   },
   {
+    // The AC6 and the AC8: the same order as the F3's (goform/setWifi), with a second network for 5 GHz. The names of
+    // the fields are read from the router's own wireless.js before anything is sent; when they are others, or a key is
+    // written in another way, nothing is sent and the script goes to the report. Both networks get one name and key,
+    // and the way back gives each its own again.
+    id: 'tenda-dual-wifi', step: 'تغيير الاسم والرمز', kind: 'router', devices: /tenda\s*ac(?:6|8)\b/i, change: true,
+    run: function (env) {
+      var KEPT = ' لم يتغير شيء.', want = env.want, own = '';
+      function no(text) { return { ok: false, text: text }; }
+      function one(name) { try { return JSON.parse(Lab.kept(name) || 'null'); } catch (e) { return null; } }
+      function kept(name) { return (own && one(own + name)) || one(name); }
+      function keep(name, value) { if (own) Lab.keep(own + name, value ? JSON.stringify(value) : null); Lab.keep(name, value ? JSON.stringify(value) : null); }
+      function sign(w) { return Lab.sha256([w.ssid, w.key, w.ssid5, w.key5].join('\n')); }
+      if (env.ssid === undefined) return no('هذا الزر يحتاج نسخة المختبر الجديدة، ففيها خانتا الاسم والرمز.' + KEPT);
+      if (!/^(change|verify|restore)$/.test(want || '')) return no('افتح «تغيير اسم الشبكة ورمزها» واكتب الاسم والرمز.' + KEPT);
+      if (env.key) Lab.secret(env.key);
+      var old = OldTenda(env);
+      if (!old) return no('لم تظهر الصفحة المعروفة لهذا الراوتر على هذا العنوان.' + KEPT);
+      if (!old.enter()) return no(old.refused + KEPT);
+      function read() {
+        var o = (old.json('/goform/getWifi?modules=wifiBasicCfg') || {}).wifiBasicCfg;
+        if (!o || ['wifiSSID', 'wifiSSID_5G', 'wifiPwd', 'wifiPwd_5G', 'wifiSecurityMode', 'wifiSecurityMode_5G'].some(function (k) { return typeof o[k] !== 'string'; }) || !o.wifiSSID) return null;
+        [o.wifiPwd, o.wifiPwd_5G].forEach(function (k) { if (k.length >= 8) Lab.secret(k); });
+        return o;
+      }
+      function pair(o) { return { ssid: o.wifiSSID, key: o.wifiPwd, ssid5: o.wifiSSID_5G, key5: o.wifiPwd_5G }; }
+      function names(w) { return w.ssid === w.ssid5 ? '«' + w.ssid + '»' : '«' + w.ssid + '» و«' + w.ssid5 + '» (5G)'; }
+      var now = read(), id = String((old.read('systemInfo').systemInfo || {}).statusWanMAC || '').toUpperCase().replace(/[^0-9A-F]/g, '');
+      if (id.length === 12 && !/^0+$/.test(id)) own = 'mac:' + id + '|';
+      var last = kept('wifi-new'), before = kept('wifi-old');
+      if (!now) return no('لم أستطع قراءة إعداد الواي فاي من الراوتر.' + KEPT);
+      if (want === 'verify') {
+        if (!last && env.ssid && env.key) { var typed = { ssid: String(env.ssid), key: String(env.key), ssid5: String(env.ssid), key5: String(env.key) }; last = { ssid: typed.ssid, sign: sign(typed) }; }
+        if (!last) return no('لا يوجد تغيير محفوظ لهذا الراوتر. اكتب الاسم والرمز في الخانتين ثم اضغط «تأكيد التغيير». اسم الشبكة الآن: ' + names(pair(now)));
+        if (sign(pair(now)) === last.sign) return { ok: true, value: 'تأكد التغيير: قرأت من الراوتر الاسم ' + names(pair(now)) + '، والرمز مطابق للمطلوب في الشبكتين.' };
+        return no('لم يُحفظ التغيير كما أُرسل. في الراوتر الآن: ' + names(pair(now)) + '. المطلوب كان «' + last.ssid + '».');
+      }
+      var to = { ssid: String(env.ssid), key: String(env.key || ''), ssid5: String(env.ssid), key5: String(env.key || '') };
+      if (want === 'restore') {
+        if (!before || !before.ssid5) return no('لا يوجد اسم ورمز قديمان محفوظان لهذا الراوتر. اكتب القديمين في الخانتين واضغط «تغيير».' + KEPT);
+        to = before;
+        Lab.secret(to.key);
+        Lab.secret(to.key5);
+      }
+      if ([to.ssid, to.ssid5].some(function (x) { return !x.trim() || x !== x.trim() || unescape(encodeURIComponent(x)).length > 32; })) return no('اسم الشبكة يجب أن يكون من 1 إلى 32 حرفاً (الحرف العربي يُحسب حرفين)، بلا فراغ في أوله أو آخره.' + KEPT);
+      if ([to.key, to.key5].some(function (x) { return !/^[\x21-\x7e]{8,63}$/.test(x); })) return no('الرمز يجب أن يكون من 8 إلى 63 حرفاً إنجليزياً أو رقماً، بلا فراغات.' + KEPT);
+      if (/^none$/i.test(now.wifiSecurityMode) || /^none$/i.test(now.wifiSecurityMode_5G)) return no('إحدى الشبكتين مفتوحة الآن بلا رمز. فعّل الحماية من صفحة الراوتر أولاً.' + KEPT);
+      if (now.wifiEn !== 'true' || now.wifiTotalEn === 'false') return no('الواي فاي مطفأ في الراوتر.' + KEPT);
+      if (sign(pair(now)) === sign(to)) return { ok: true, value: 'هذا هو الاسم والرمز الموجودان الآن.' + KEPT };
+
+      Lab.progress('يتأكد من طريقة الحفظ في صفحة الراوتر');
+      var t = /ac8\b/i.test(env.device || '') ? TendaAc8(env) : null, script = '';
+      try { script = ((t && t.file('/js/wireless.js')) || old.file('/js/wireless.js') || '').replace(/\s+/g, ' '); } catch (e) { Lab.log('DUAL WIFI script ' + e.message); }
+      // The module of the names and keys: from its own name to the end of what it sends.
+      var at = script.search(/moduleName\s*=\s*["']wifiBasicCfg["']/), start = at < 0 ? -1 : script.indexOf('getSubmitData', at), next = at < 0 ? -1 : script.slice(at + 30).search(/moduleName\s*=\s*["']/), fields = null, doubt = '';
+      if (start >= 0 && next >= 0 && start > at + 30 + next) start = -1;
+      if (start >= 0) {
+        var open = script.indexOf('{', script.indexOf('data', start)), deep = 0, end = open, quote = '', parts = [], piece = '';
+        for (; end >= 0 && end < script.length; end++) {
+          var c = script.charAt(end);
+          if (quote) { if (c === quote && script.charAt(end - 1) !== '\\') quote = ''; } else if (c === '"' || c === "'") quote = c;
+          else if (/[{(\[]/.test(c)) { if (deep++ === 0) continue; } else if (/[})\]]/.test(c)) { if (--deep === 0) { parts.push(piece); break; } }
+          else if (c === ',' && deep === 1) { parts.push(piece); piece = ''; continue; }
+          piece += c;
+        }
+        fields = [];
+        parts.forEach(function (x) { var m = /^\s*["']?(\w+)["']?\s*:\s*([\s\S]+)$/.exec(x); if (m) fields.push([m[1], m[2].trim()]); else if (x.trim()) doubt = doubt || 'جزء غير مفهوم'; });
+        // What is done to the fields afterwards must be a copy at most, never another way of writing the key.
+        var rest = script.slice(end + 1, end + 1500), stop = rest.search(/return\s+[\w.]*objToString\s*\(/);
+        if (stop < 0) doubt = doubt || 'نهاية الإرسال غير معروفة'; else if (/encode(?!URI)|encrypt|md5|sha\d|aes|base64|\+=/i.test(rest.slice(0, stop))) doubt = doubt || 'ترميز بعد الجمع';
+      }
+      var give = { wifiSSID: to.ssid, wifiSSID_5G: to.ssid5, wifiPwd: to.key, wifiPwd_5G: to.key5 }, body = [], has = {};
+      if (!fields || !fields.length) doubt = doubt || 'لم أجد خانات الإرسال';
+      (fields || []).forEach(function (f) {
+        var k = f[0];
+        has[k] = 1;
+        if (/^module\d+$/.test(k)) { if (!/moduleName|wifiBasicCfg/.test(f[1])) doubt = doubt || k; body.push(k + '=wifiBasicCfg'); return; }
+        if (give[k] !== undefined) { if (!/^\$\(\s*["'][^"']+["']\s*\)\.val\(\)$/.test(f[1])) doubt = doubt || k + ' يُكتب بطريقة أخرى'; body.push(k + '=' + encodeURIComponent(give[k])); return; }
+        if (!/^(?:wifi(?:En|HideSSID|SecurityMode)(?:_5G)?|wifiTotalEn|doubleBandUnityEnable|HasDoubleBandUnity)$/.test(k) || typeof now[k] !== 'string') { doubt = doubt || 'خانة غير معروفة: ' + k; return; }
+        body.push(k + '=' + encodeURIComponent(now[k]));
+      });
+      ['module1', 'wifiSSID', 'wifiSSID_5G', 'wifiPwd', 'wifiPwd_5G', 'wifiEn', 'wifiSecurityMode', 'wifiSecurityMode_5G'].forEach(function (k) { if (!has[k]) doubt = doubt || 'خانة ناقصة: ' + k; });
+      function show() { var code = readable(at < 0 ? script : script.slice(Math.max(0, at - 200), at + 9000)); for (var i = 0; i < Math.min(code.length, 10500); i += 3500) Lab.log('DUAL WIFI script ' + code.slice(i, i + 3500)); Lab.log('DUAL WIFI fields ' + (fields || []).map(function (f) { return f[0]; }).join(' ') + ' | ' + doubt); }
+      show();
+      if (doubt) return no('طريقة الحفظ في هذا الراوتر مختلفة عن المعروفة (' + doubt + '). لم أرسل شيئاً ولم يتغير شيء. أرسل تقرير الراوتر كاملاً، ففيه الطريقة.');
+
+      // Written before the order, in case the phone is cut off: the way back, and what to look for afterwards.
+      keep('wifi-old', pair(now));
+      keep('wifi-new', { ssid: to.ssid, sign: sign(to) });
+      Lab.progress('يرسل الاسم والرمز');
+      var a = null, lost = '';
+      // Sent once and never repeated.
+      try { a = old.post('/goform/setWifi', body.join('&')); } catch (e) { lost = String(e.message).slice(0, 80); }
+      Lab.log('DUAL WIFI answer ' + (a ? a.code + ' ' + (a.answer ? 'errCode ' + a.answer.errCode : a.text) : lost));
+      if (a && !(a.answer && Number(a.answer.errCode) === 0)) {
+        keep('wifi-new', last);
+        keep('wifi-old', before);
+        return no('لم يقبل الراوتر التغيير (' + (a.answer ? 'errCode ' + a.answer.errCode : a.code + ' ' + a.text) + ').');
+      }
+      var seen = null, out = false;
+      for (var i = 0; i < 4 && !out; i++) {
+        Lab.sleep(2500);
+        try { seen = read(); } catch (e) { out = true; }
+        if (seen && sign(pair(seen)) === sign(to)) return { ok: true, value: 'تغيّر الاسم إلى ' + names(to) + ' مع الرمز المطلوب، وقرأت ذلك من الراوتر بعد الحفظ.' };
+      }
+      var then = ' اتصل الآن بشبكة ' + names(to) + ' بالرمز ' + (want === 'restore' ? 'القديم' : 'الجديد') + '، ثم اضغط «تأكيد التغيير».';
+      if (lost) return no('أُرسل، بانتظار التأكيد: انقطع الواي فاي قبل وصول الرد، وهذا طبيعي.' + then + ' إذا لم تظهر الشبكة، فابحث عن الاسم السابق.');
+      if (!out) return no('قبل الراوتر الأمر، لكن الاسم والرمز لم يتغيرا بعد عند القراءة. انتظر دقيقة ثم اضغط «تأكيد التغيير».');
+      return { ok: true, value: 'قبل الراوتر التغيير، وانقطع الواي فاي كما هو متوقع.' + then };
+    }
+  },
+  {
     // An ONT (fiber and router in one) of any maker: what its sign-in page shows to anyone who opens it. Nothing is
     // sent to it. The maker and the model come from here, and how its page signs in goes to the log for its code.
     id: 'ont-look', step: 'قراءة صفحة ONT', kind: 'ont', devices: /^ONT\b/i, change: false,
@@ -1768,7 +1879,7 @@ var CODES = [
   {
     // Reading only: how a router's own page saves the name and the key of its Wi-Fi, so that the change is written
     // from what the router itself sends. Names of networks stay readable; keys are hidden.
-    id: 'wifi-way', step: 'طريقة تغيير الشبكة', kind: 'router', devices: /tenda\s*(?:ac(?:6|8|19)|f3)\b|wr845n/i, change: false,
+    id: 'wifi-way', step: 'طريقة تغيير الشبكة', kind: 'router', devices: /tenda\s*(?:ac(?:6|8|19)|f3)\b|wr845n|huawei/i, change: false,
     run: function (env) {
       var tail = [], found = false, KEPT = ' لم يتغير شيء.', d = env.device || '';
       function no(text) { return { ok: false, text: text }; }
@@ -1788,7 +1899,23 @@ var CODES = [
         tail.push('WIFI now ' + name + ' ' + (o ? JSON.stringify(o, function (k, v) { return v && typeof v !== 'object' && /pwd|pass|key|psk/i.test(k) && !/^(true|false)$/.test(v) ? '(' + String(v).length + ' chars)' : v; }).slice(0, 3000) : 'no answer'));
       }
       Lab.progress('يدخل إلى الراوتر');
-      if (/wr845n/i.test(d)) {
+      if (/huawei/i.test(d)) {
+        var hw = Huawei(env), not = hw.login();
+        if (not) return no(not + KEPT);
+        var text = function (path) { try { var a = hw.page(path); return a.code === 200 ? a.body : ''; } catch (e) { return ''; } };
+        try {
+          Lab.progress('يقرأ صفحة الواي فاي');
+          // The pages of its menu that speak of the Wi-Fi, each with its own script.
+          var views = ((text('/router/router.js').match(/\/views\/[\w\/]+/g) || []).concat(['/views/wifi/wifi', '/views/wlan/wlan', '/views/guide/guide'])).filter(function (x, i, a) { return /wi-?fi|wlan|guide/i.test(x) && a.indexOf(x) === i; });
+          tail.push('WIFI views ' + views.join(' '));
+          views.slice(0, 9).forEach(function (x) {
+            Lab.sleep(150);
+            near(x, text(x + '.js'), 'WlanGuideBasic\\w*|WpaPreSharedKey|WlanGuideSetting|(?:rsa|RSA)\\w*[eE]ncrypt|_scram\\b', 350, 900, 6000);
+          });
+          near('api.js', text('/js/api.js'), 'WlanGuideBasic|wlanwifisync|publickey', 60, 160, 1200);
+          state('WlanGuideBasic', hw.get('ntwk/WlanGuideBasic?type=notshowpassall'));
+        } finally { hw.logout(); }
+      } else if (/wr845n/i.test(d)) {
         var t = TpCgi(env), why = t.login();
         if (why) return no(why + KEPT);
         Lab.progress('يقرأ صفحة الواي فاي');
@@ -2644,7 +2771,7 @@ var SKIP = [
   // Its system page does not ask for a new version as the AC8's does, and the search is answered with nothing.
   { kind: 'router', devices: /tenda\s*f3\b/i, step: 'التحديث' },
   // Only by its own button, never in a quick check.
-  { kind: 'router', devices: /tenda|wr845n/i, step: 'طريقة تغيير الشبكة' },
+  { kind: 'router', devices: /tenda|wr845n|huawei/i, step: 'طريقة تغيير الشبكة' },
   // The F3 (V03.03.01.40) shows how long the internet is connected only, and nine of its scripts have no TR-069.
   { kind: 'router', devices: /tenda\s*f3\b/i, step: 'مدة تشغيل الجهاز' },
   { kind: 'router', devices: /tenda\s*f3\b/i, step: 'الربط بالسيرفر' },
