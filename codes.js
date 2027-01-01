@@ -8,13 +8,15 @@
 // ENV: host, user, password, device, address, port, server {url, user, password}, and in newer builds mac and want ('block', 'unblock'),
 // ssid and key (the new name and key of the Wi-Fi, with want 'change', 'verify' or 'restore').
 // A code whose step is 'فحص سريع' is the whole sign-in and quick check of its type; it returns the check's lines.
+// kind: 'router', 'onu' or 'ont' (only in newer builds; the device's name then begins with "ONT ").
+// A code whose step is 'موديل الراوتر' is no step: the lab runs it after a sign-in, and takes the model it returns.
 // Lab: tenda(modules), tendaSet(module, value), deco(path, payload), c80(text, query), tplink(page),
 //      decoRaw(path, payload, plain) (whole answer; only in newer builds), onu(path, body), http(method, url, headers, body), time(seconds), log, sleep, secret, md5,
 //      keep(name, value), kept(name) (remembered on the phone for this router; only in newer builds),
 //      sha256, aesEncrypt(key, iv, text), aesDecrypt(key, iv, base64), progress.
-var CODES_VERSION = '70';
+var CODES_VERSION = '71';
 // Raised together with Codes.BUILD when the screens change, so an older app says that it needs a new build.
-var LAB_BUILD = 11;
+var LAB_BUILD = 12;
 
 // Remote management of the Archer C80 family, as its own administration page saves it: the block RMTHOST
 // with rule 0 (off), 1 (everyone) or 2 (one address), addr, port, enableHttps and httpsPort. The block's
@@ -1684,6 +1686,83 @@ var CODES = [
       if (lost) return no('أُرسل التغيير وانقطع الاتصال قبل وصول الرد، فقد يكون تغيّر.' + next + ' إذا لم تظهر الشبكة، فابحث عن الاسم السابق.');
       if (!out) return no('قبل الراوتر الأمر، لكن الاسم والرمز لم يتغيرا بعد عند القراءة. انتظر دقيقة ثم اضغط «تأكيد التغيير».');
       return { ok: true, value: 'قبل الراوتر التغيير، وانقطع الواي فاي كما هو متوقع.' + next };
+    }
+  },
+  {
+    // An ONT (fiber and router in one) of any maker: what its sign-in page shows to anyone who opens it. Nothing is
+    // sent to it. The maker and the model come from here, and how its page signs in goes to the log for its code.
+    id: 'ont-look', step: 'قراءة صفحة ONT', kind: 'ont', devices: /^ONT\b/i, change: false,
+    run: function (env) {
+      var base = 'http://' + env.host, seen = {}, server = '';
+      function get(path) {
+        for (var i = 0; i < 4; i++) {
+          var a;
+          try { a = Lab.http('GET', base + path, { 'Referer': base + '/' }); } catch (e) { return { body: '', path: path }; }
+          server = server || String((a.headers || {}).server || '');
+          if (!(a.code >= 300 && a.code < 400)) return { body: a.code === 200 ? a.body || '' : '', path: path, code: a.code };
+          var to = String((a.headers || {}).location || '');
+          if (/^https?:/i.test(to) && to.replace(/^https?:\/\//i, '').split(/[\/:]/)[0] !== env.host) return { body: '', path: path };
+          to = to.replace(/^https?:\/\/[^\/]+/i, '') || '/';
+          path = to.charAt(0) === '/' ? to : '/' + to;
+        }
+        return { body: '', path: path };
+      }
+      Lab.progress('قراءة صفحة الجهاز…');
+      var first = get('/'), all = first.body, pages = [first];
+      if (!first.code) return { ok: false, text: 'لا يرد أي جهاز على ' + env.host + '. اتصل بواي فاي جهاز ONT أولاً.' };
+      function linked(page, rule) {
+        var out = [], m;
+        while ((m = rule.exec(page.body))) {
+          var p = m[1].replace(/^https?:\/\/[^\/]+/i, '').replace(/^\.\//, '');
+          if (!p || /^(data|javascript|about):/i.test(p)) continue;
+          if (p.charAt(0) !== '/') p = page.path.replace(/[?#].*$/, '').replace(/[^\/]*$/, '') + p;
+          if (!seen[p]) { seen[p] = 1; out.push(p); }
+        }
+        return out;
+      }
+      // The sign-in form is often in a frame, or behind a page that only moves on.
+      linked(first, /<i?frame[^>]+src\s*=\s*["']([^"']+)["']/ig).concat(linked(first, /(?:location(?:\.href)?\s*=|url=)\s*["']?([^"'>\s;]+\.(?:html?|asp|php|gch|cgi))/ig))
+        .slice(0, 3).forEach(function (p) { var a = get(p); pages.push(a); all += '\n' + a.body; });
+      var scripts = [];
+      pages.forEach(function (page) { scripts = scripts.concat(linked(page, /<script[^>]+src\s*=\s*["']([^"']+)["']/ig)); });
+      scripts.filter(function (p) { return !/jquery|bootstrap|respond|html5|echarts|lang/i.test(p); }).slice(0, 10).forEach(function (p) {
+        var js = get(p).body, at, last = -2000, n = 0, rule = /login|encrypt|RandCount|hex_md5|sha256|base64/ig;
+        while ((at = rule.exec(js)) && n < 5) {
+          if (at.index - last < 900) continue;
+          last = at.index; n++;
+          Lab.log('ONT script ' + p + ': ' + readable(js.slice(Math.max(0, last - 200), last + 700)));
+        }
+      });
+      pages.forEach(function (page) {
+        Lab.log('ONT page ' + page.path + ' (' + page.body.length + '): ' + readable(page.body.replace(/<style[\s\S]*?<\/style>/gi, '')).slice(0, 3500));
+      });
+      var title = ((/<title[^>]*>([^<]{2,60})</i.exec(all) || [])[1] || '').trim();
+      var said = ((/\b(?:ProductName|ProductType|DeviceModel|ModelName|product_?name|device_?model)["']?\s*[:=]\s*["']([\w .\-]{3,24})["']/i.exec(all) || [])[1] || '').trim();
+      var text = server + ' ' + title + ' ' + said + ' ' + all, maker =
+        /huawei|echolife|optixstar|GetRandCount|hwlogin/i.test(text) ? 'Huawei' : /\btenda/i.test(text) ? 'Tenda' :
+        /\bzte\b|ZXHN|Frm_Logintoken/i.test(text) ? 'ZTE' : /\bnokia\b|alcatel/i.test(text) ? 'Nokia' : /fiberhome/i.test(text) ? 'FiberHome' :
+        /tp-?link/i.test(text) ? 'TP-Link' : /v-?sol\b/i.test(text) ? 'VSOL' : '';
+      var model = /\d/.test(said) ? said : (/\b((?:HG|EG|HS|HN|OG)\d{1,4}[A-Z]?\w{0,5}|F[46]\d{2}[A-Z]{0,2}|G-\d{3,4}\w?-\w|XC?\d{3}-\w+)\b/.exec(title + ' ' + (maker ? all.replace(/<[^>]*>/g, ' ') : '')) || [])[1] || '';
+      model = model.replace(/^(huawei|tenda|zte|nokia)\s*/i, '');
+      var name = (maker + ' ' + model).trim();
+      if (!name) return { ok: true, value: 'رد الجهاز، ولا يكتب شركته ولا موديله' + (title ? '. عنوان صفحته: ' + title : '') + '. اكتبهما من الملصق.' };
+      return { ok: true, value: name + (model ? '' : ' (الموديل غير مكتوب في صفحته، اكتبه من الملصق)'), model: name };
+    }
+  },
+  {
+    // The older Tenda pages do not write their model. Once the user has written it, it is remembered on the phone under
+    // the router's own address, and told the next time, whatever the network is called then.
+    id: 'tenda-name', step: 'موديل الراوتر', kind: 'router', devices: /^tenda/i, change: false,
+    run: function (env) {
+      var old = OldTenda(env), name = String(env.device || '').replace(/^tenda\s*/i, '').trim();
+      // Reads with the sign-in that is already open, and never tries one: some of them lock after a few wrong tries.
+      if (!old) return { ok: false, text: 'لم أقرأ عنوان الراوتر.' };
+      var id = String((old.read('systemInfo').systemInfo || {}).statusWanMAC || '').toUpperCase().replace(/[^0-9A-F]/g, '');
+      if (!/^[0-9A-F]{12}$/.test(id) || /^0+$/.test(id)) return { ok: false, text: 'لم أقرأ عنوان الراوتر.' };
+      var known = Lab.kept('mac:' + id + '|model');
+      if (!name) return known ? { ok: true, value: known, model: known } : { ok: false, text: 'لم يُكتب موديل هذا الراوتر من قبل.' };
+      if (!known || known.toLowerCase() !== name.toLowerCase()) Lab.keep('mac:' + id + '|model', name);
+      return { ok: true, value: name };
     }
   },
   {
