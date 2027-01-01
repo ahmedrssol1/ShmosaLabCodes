@@ -14,7 +14,7 @@
 //      decoRaw(path, payload, plain) (whole answer; only in newer builds), onu(path, body), http(method, url, headers, body), time(seconds), log, sleep, secret, md5,
 //      keep(name, value), kept(name) (remembered on the phone for this router; only in newer builds),
 //      sha256, aesEncrypt(key, iv, text), aesDecrypt(key, iv, base64), progress.
-var CODES_VERSION = '74';
+var CODES_VERSION = '75';
 // Raised together with Codes.BUILD when the screens change, so an older app says that it needs a new build.
 var LAB_BUILD = 12;
 
@@ -407,6 +407,14 @@ function TendaMaster(env) {
     return 'لم يقبل الراوتر الدخول. لا تكرر المحاولة، وأرسل التقرير.';
   };
   return self;
+}
+
+// The way back that the lab showed before it asked (newer builds send it in ssid and key) must be the one of this very
+// router. When it is not, the right one is put where the lab looks, and the reason comes back in words.
+function otherWayBack(env, before) {
+  if (!(Number(env.build) >= 13) || !env.ssid || (env.ssid === before.ssid && env.key === before.key)) return '';
+  Lab.keep('wifi-old', JSON.stringify(before));
+  return 'الاسم والرمز اللذان ظهرا في النافذة يخصان راوتراً آخر. اضغط «إرجاع القديم» مرة أخرى ليظهر المحفوظ لهذا الراوتر.';
 }
 
 // The report hides whatever follows words like "password=", which is just the part of a script that is needed.
@@ -1650,9 +1658,11 @@ var CODES = [
       var ssid = String(env.ssid), key = String(env.key || '');
       if (want === 'restore') {
         if (!before) return no('لا يوجد اسم ورمز قديمان محفوظان لهذا الراوتر. اكتب القديمين في الخانتين واضغط «تغيير».' + KEPT);
+        Lab.secret(before.key);
+        var other = otherWayBack(env, before);
+        if (other) return no(other + KEPT);
         ssid = before.ssid;
         key = before.key;
-        Lab.secret(key);
       }
       if (!ssid.trim() || ssid !== ssid.trim() || unescape(encodeURIComponent(ssid)).length > 32) return no('اسم الشبكة يجب أن يكون من 1 إلى 32 حرفاً (الحرف العربي يُحسب حرفين)، بلا فراغ في أوله أو آخره.' + KEPT);
       if (!/^[\x21-\x7e]{8,63}$/.test(key)) return no('الرمز يجب أن يكون من 8 إلى 63 حرفاً إنجليزياً أو رقماً، بلا فراغات.' + KEPT);
@@ -1731,6 +1741,8 @@ var CODES = [
         to = before;
         Lab.secret(to.key);
         Lab.secret(to.key5);
+        var other = otherWayBack(env, before);
+        if (other) return no(other + KEPT);
       }
       if ([to.ssid, to.ssid5].some(function (x) { return !x.trim() || x !== x.trim() || unescape(encodeURIComponent(x)).length > 32; })) return no('اسم الشبكة يجب أن يكون من 1 إلى 32 حرفاً (الحرف العربي يُحسب حرفين)، بلا فراغ في أوله أو آخره.' + KEPT);
       if ([to.key, to.key5].some(function (x) { return !/^[\x21-\x7e]{8,63}$/.test(x); })) return no('الرمز يجب أن يكون من 8 إلى 63 حرفاً إنجليزياً أو رقماً، بلا فراغات.' + KEPT);
@@ -1786,6 +1798,98 @@ var CODES = [
         keep('wifi-new', last);
         keep('wifi-old', before);
         return no('لم يقبل الراوتر التغيير (' + (a.answer ? 'errCode ' + a.answer.errCode : a.code + ' ' + a.text) + ').');
+      }
+      var seen = null, out = false;
+      for (var i = 0; i < 4 && !out; i++) {
+        Lab.sleep(2500);
+        try { seen = read(); } catch (e) { out = true; }
+        if (seen && sign(pair(seen)) === sign(to)) return { ok: true, value: 'تغيّر الاسم إلى ' + names(to) + ' مع الرمز المطلوب، وقرأت ذلك من الراوتر بعد الحفظ.' };
+      }
+      var then = ' اتصل الآن بشبكة ' + names(to) + ' بالرمز ' + (want === 'restore' ? 'القديم' : 'الجديد') + '، ثم اضغط «تأكيد التغيير».';
+      if (lost) return no('أُرسل، بانتظار التأكيد: انقطع الواي فاي قبل وصول الرد، وهذا طبيعي.' + then + ' إذا لم تظهر الشبكة، فابحث عن الاسم السابق.');
+      if (!out) return no('قبل الراوتر الأمر، لكن الاسم والرمز لم يتغيرا بعد عند القراءة. انتظر دقيقة ثم اضغط «تأكيد التغيير».');
+      return { ok: true, value: 'قبل الراوتر التغيير، وانقطع الواي فاي كما هو متوقع.' + then };
+    }
+  },
+  {
+    // The AC19's own wireless_ssid.js: one form, goform/WifiBasicSet, with both networks in it. Everything but the names
+    // and the keys goes back as it was read. With "doubleBand" on, its page sends the first network's values for both.
+    id: 'ac19-wifi', step: 'تغيير الاسم والرمز', kind: 'router', devices: /tenda\s*ac19\b/i, change: true,
+    run: function (env) {
+      var KEPT = ' لم يتغير شيء.', want = env.want, own = '';
+      function no(text) { return { ok: false, text: text }; }
+      function one(name) { try { return JSON.parse(Lab.kept(name) || 'null'); } catch (e) { return null; } }
+      function kept(name) { return (own && one(own + name)) || one(name); }
+      function keep(name, value) { if (own) Lab.keep(own + name, value ? JSON.stringify(value) : null); Lab.keep(name, value ? JSON.stringify(value) : null); }
+      function sign(w) { return Lab.sha256([w.ssid, w.key, w.ssid5, w.key5].join('\n')); }
+      if (env.ssid === undefined) return no('هذا الزر يحتاج نسخة المختبر الجديدة، ففيها خانتا الاسم والرمز.' + KEPT);
+      if (!/^(change|verify|restore)$/.test(want || '')) return no('افتح «تغيير اسم الشبكة ورمزها» واكتب الاسم والرمز.' + KEPT);
+      if (env.key) Lab.secret(env.key);
+      var t = TendaMaster(env), why = t.login();
+      if (why) return no(why + KEPT);
+      function low(x) { return x.toLowerCase(); }
+      var FIELDS = ['doubleBand', 'wrlEn', 'wrlEn_5g', 'security', 'security_5g', 'ssid', 'ssid_5g', 'hideSsid', 'hideSsid_5g', 'wrlPwd', 'wrlPwd_5g'];
+      function read() {
+        var o = t.json('WifiBasicGet');
+        if (!o || FIELDS.some(function (k) { return typeof o[k] !== 'string'; }) || !o.ssid || ['doubleBand', 'wrlEn', 'wrlEn_5g', 'hideSsid', 'hideSsid_5g'].some(function (k) { return !/^[01]$/.test(o[k]); })) return null;
+        [o.wrlPwd, o.wrlPwd_5g].forEach(function (k) { if (k.length >= 8) Lab.secret(k); });
+        return o;
+      }
+      function pair(o) { var both = o.doubleBand === '1'; return { ssid: o.ssid, key: o.wrlPwd, ssid5: both ? o.ssid : o.ssid_5g, key5: both ? o.wrlPwd : o.wrlPwd_5g }; }
+      function names(w) { return w.ssid === w.ssid5 ? '«' + w.ssid + '»' : '«' + w.ssid + '» و«' + w.ssid5 + '» (5G)'; }
+      var now = read(), id = String((t.json('GetRouterStatus') || {}).lanMAC || '').toUpperCase().replace(/[^0-9A-F]/g, '');
+      if (id.length === 12 && !/^0+$/.test(id)) own = 'mac:' + id + '|';
+      var last = kept('wifi-new'), before = kept('wifi-old');
+      if (!now) return no('لم أستطع قراءة إعداد الواي فاي من الراوتر.' + KEPT);
+      if (want === 'verify') {
+        if (!last && env.ssid && env.key) { var typed = { ssid: String(env.ssid), key: String(env.key), ssid5: String(env.ssid), key5: String(env.key) }; last = { ssid: typed.ssid, sign: sign(typed) }; }
+        if (!last) return no('لا يوجد تغيير محفوظ لهذا الراوتر. اكتب الاسم والرمز في الخانتين ثم اضغط «تأكيد التغيير». اسم الشبكة الآن: ' + names(pair(now)));
+        if (sign(pair(now)) === last.sign) return { ok: true, value: 'تأكد التغيير: قرأت من الراوتر الاسم ' + names(pair(now)) + '، والرمز مطابق للمطلوب في الشبكتين.' };
+        return no('لم يُحفظ التغيير كما أُرسل. في الراوتر الآن: ' + names(pair(now)) + '. المطلوب كان «' + last.ssid + '».');
+      }
+      var to = { ssid: String(env.ssid), key: String(env.key || ''), ssid5: String(env.ssid), key5: String(env.key || '') };
+      if (want === 'restore') {
+        if (!before || !before.ssid5) return no('لا يوجد اسم ورمز قديمان محفوظان لهذا الراوتر. اكتب القديمين في الخانتين واضغط «تغيير».' + KEPT);
+        to = before;
+        Lab.secret(to.key);
+        Lab.secret(to.key5);
+        var other = otherWayBack(env, before);
+        if (other) return no(other + KEPT);
+      }
+      if ([to.ssid, to.ssid5].some(function (x) { return !x.trim() || x !== x.trim() || unescape(encodeURIComponent(x)).length > 32; })) return no('اسم الشبكة يجب أن يكون من 1 إلى 32 حرفاً (الحرف العربي يُحسب حرفين)، بلا فراغ في أوله أو آخره.' + KEPT);
+      if ([to.key, to.key5].some(function (x) { return !/^[\x21-\x7e]{8,63}$/.test(x); })) return no('الرمز يجب أن يكون من 8 إلى 63 حرفاً إنجليزياً أو رقماً، بلا فراغات.' + KEPT);
+      if (/^none$/i.test(now.security) || (now.doubleBand !== '1' && /^none$/i.test(now.security_5g))) return no('إحدى الشبكتين مفتوحة الآن بلا رمز. فعّل الحماية من صفحة الراوتر أولاً.' + KEPT);
+      if (now.wrlEn !== '1') return no('الواي فاي مطفأ في الراوتر.' + KEPT);
+      if (now.doubleBand === '1' && (to.ssid !== to.ssid5 || to.key !== to.key5)) return no('النطاقان مدموجان الآن باسم واحد، والمحفوظ اسمان مختلفان. افصلهما من صفحة الراوتر أولاً.' + KEPT);
+      if (sign(pair(now)) === sign(to)) return { ok: true, value: 'هذا هو الاسم والرمز الموجودان الآن.' + KEPT };
+
+      Lab.progress('يتأكد من طريقة الحفظ في صفحة الراوتر');
+      var script = t.file('/js/wireless_ssid.js').replace(/\s+/g, ' '), part = (/var dataObj = \{([\s\S]*?)\}\s*,\s*dataStr/.exec(script) || [])[1] || '', doubt = '';
+      var found = (part.match(/"[a-z]\w*"\s*:/gi) || []).map(function (x) { return x.replace(/\W/g, ''); });
+      if (!/setUrl\s*:\s*"goform\/WifiBasicSet"/.test(script)) doubt = 'عنوان الحفظ مختلف';
+      // Its names are sent as the script writes them; capital letters may differ from those of the reading.
+      else if (found.map(low).sort().join() !== FIELDS.map(low).sort().join()) doubt = 'الخانات مختلفة';
+      else if (['ssid', 'ssid_5g', 'wrlPwd', 'wrlPwd_5g'].some(function (k) { return !new RegExp('"' + k + '"\\s*:\\s*\\$\\("#' + k + '"\\)\\.val\\(\\)', 'i').test(part); })) doubt = 'الاسم أو الرمز يُكتب بطريقة أخرى';
+      if (doubt) {
+        Lab.log('AC19 WIFI script ' + readable(script).slice(0, 3800));
+        return no('طريقة الحفظ في هذا الراوتر مختلفة عن المعروفة (' + doubt + '). لم أرسل شيئاً ولم يتغير شيء. أرسل تقرير الراوتر كاملاً، ففيه الطريقة.');
+      }
+      var give = {}, real = {};
+      FIELDS.forEach(function (k) { give[k] = now[k]; real[low(k)] = k; });
+      give.ssid = to.ssid; give.wrlPwd = to.key; give.ssid_5g = to.ssid5; give.wrlPwd_5g = to.key5;
+      if (give.doubleBand === '1') FIELDS.forEach(function (k) { give[k] = give[k.replace('_5g', '')]; });
+
+      // Written before the order, in case the phone is cut off: the way back, and what to look for afterwards.
+      keep('wifi-old', pair(now));
+      keep('wifi-new', { ssid: to.ssid, sign: sign(to) });
+      Lab.progress('يرسل الاسم والرمز');
+      var a = null, lost = '';
+      // Sent once and never repeated.
+      try { a = t.send('WifiBasicSet', found.map(function (k) { return k + '=' + encodeURIComponent(give[real[low(k)]]); }).join('&')); } catch (e) { lost = String(e.message).slice(0, 80); Lab.log('AC19 WIFI answer ' + lost); }
+      if (a && a.err !== 0) {
+        keep('wifi-new', last);
+        keep('wifi-old', before);
+        return no('لم يقبل الراوتر التغيير (' + (a.err === null ? a.code : 'errCode ' + a.err) + ').');
       }
       var seen = null, out = false;
       for (var i = 0; i < 4 && !out; i++) {
