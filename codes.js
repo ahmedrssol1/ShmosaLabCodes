@@ -21,7 +21,7 @@
 // The reply can carry rows: [{ title, text, button, want, confirm }], firmware, and address (the device's own on the internet side).
 // undo: the want that takes a change back. keep('backup:' + step, ...) makes «إرجاع» appear for that step; what is kept is encrypted.
 // A change that was sent must be read back before it is called done: a code is never run a second time by itself.
-var CODES_VERSION = '89';
+var CODES_VERSION = '90';
 // Raised together with Codes.BUILD when the screens change, so an older app says that it needs a new build.
 var LAB_BUILD = 15;
 
@@ -275,6 +275,59 @@ var DECO_CWMP = 'admin/cwmp?form=cwmp_info';
 function decoData(a) {
   var d = a && (Number(a.error_code) === 0 ? a.result || a.data : a.success === true ? a.data || a.result : null);
   return d && typeof d === 'object' && !Array.isArray(d) ? d : null;
+}
+
+// A sign-in of its own to a Deco, as its page does it. The app's sign-in opens the good answers only; here a refusal
+// (500) is opened too, which is where the Deco says why. The password is sent once: null when it does not get in.
+function DecoWeb(env) {
+  var root = 'https://' + env.host + '/cgi-bin/luci/;stok=', cookie = '', stok = '', seq = 0, hash = '', lock = null;
+  if (typeof BigInt === 'undefined') return null;
+  function hex16() { for (var t = ''; t.length < 16;) t += Math.floor(Math.random() * 16).toString(16); return t; }
+  var aes = hex16(), iv = hex16();
+  [aes, iv].forEach(function (x) { Lab.secret(x); });
+  // RSA with PKCS#1 v1.5 padding; the text is plain ASCII.
+  function rsa(text, key) {
+    var n = BigInt('0x' + key[0]), e = BigInt('0x' + key[1]), size = key[0].length / 2, block = '0002', out = BigInt(1), i;
+    for (i = 0; i < size - 3 - text.length; i++) block += ('0' + (1 + Math.floor(Math.random() * 255)).toString(16)).slice(-2);
+    block += '00';
+    for (i = 0; i < text.length; i++) block += ('0' + text.charCodeAt(i).toString(16)).slice(-2);
+    var b = BigInt('0x' + block) % n, zero = BigInt(0), one = BigInt(1);
+    while (e > zero) { if (e & one) out = out * b % n; b = b * b % n; e >>= one; }
+    out = out.toString(16);
+    while (out.length < key[0].length) out = '0' + out;
+    return out;
+  }
+  function post(path, body) {
+    var h = { 'Content-Type': 'application/json', 'Referer': 'https://' + env.host + '/webpages/index.html' };
+    if (cookie) h.Cookie = cookie;
+    return Lab.http('POST', root + path, h, body);
+  }
+  function seal(text, first) {
+    var data = Lab.aesEncrypt(aes, iv, text), sign = (first ? 'k=' + aes + '&i=' + iv + '&' : '') + 'h=' + hash + '&s=' + (seq + data.length), out = '';
+    for (var i = 0; i < sign.length; i += 53) out += rsa(sign.slice(i, i + 53), lock);
+    return 'sign=' + out + '&data=' + encodeURIComponent(data);
+  }
+  // { code, o: the answer, text: what it says when it is not the usual answer }
+  function open(a) {
+    var body = String(a.body || ''), data = body, text = '', o = null;
+    try { data = JSON.parse(body).data || body; } catch (e) { }
+    try { text = Lab.aesDecrypt(aes, iv, data); } catch (e) { text = ''; }
+    try { o = JSON.parse(text || body); } catch (e) { }
+    return { code: Number(a.code), o: o, text: text };
+  }
+  if (/[^\x00-\x7f]/.test(env.password) || env.password.length > 100) return null;
+  var keys = JSON.parse(post('/login?form=keys&operation=read', '').body).result, auth = JSON.parse(post('/login?form=auth&operation=read', '').body).result;
+  lock = auth.key;
+  seq = Number(auth.seq);
+  hash = Lab.md5('admin' + env.password);
+  Lab.secret(hash);
+  var a = post('/login?form=login', seal(JSON.stringify({ params: { password: rsa(env.password, keys.password) }, operation: 'login' }), true)), back = open(a).o || {};
+  cookie = (/sysauth=[^;]+/.exec(String((a.headers || {})['set-cookie'] || '')) || [''])[0];
+  stok = (back.result || {}).stok || '';
+  if (Number(back.error_code) !== 0 || !stok || !cookie) return null;
+  Lab.secret(stok);
+  Lab.secret(cookie.slice(8));
+  return { ask: function (path, body) { return open(post(stok + '/' + path, seal(JSON.stringify(body), false))); } };
 }
 
 // The TP-Link pages that ask "/cgi" for named objects (seen on a WR845N): the sign-in is a cookie that the login page
@@ -2955,12 +3008,12 @@ var CODES = [
   {
     // The name and key of a Deco: admin/wireless?form=wlan holds, for each band, the home network under "host" and the
     // guest one beside it, with names and keys in base64. Only the name and key of "host" change, on every band it
-    // has and in one order. The main unit passes them on to the others. Sent with the name and key alone, a Deco M4R
-    // (1.8.2) answers 500 and changes nothing, so the rest of "host" goes with them as it was read, and if that is
-    // refused too, the whole answer as it was read. The next form is sent only after a reading shows nothing changed.
+    // has and in one order. The main unit passes them on to the others. A Deco M4R (1.8.2) answers 500 and changes
+    // nothing, the same whether the name and key go alone, with the rest of "host", or inside the whole answer. So the
+    // order is sent once through a sign-in of the code's own, which can open that answer and tell why.
     id: 'deco-wifi', step: 'تغيير الاسم والرمز', kind: 'router', devices: /^(?!time:).*\bdeco\b/i, change: true,
     run: function (env) {
-      var KEPT = ' لم يتغير شيء.', want = env.want, WLAN = 'admin/wireless?form=wlan', rest = '', raw = null;
+      var KEPT = ' لم يتغير شيء.', want = env.want, WLAN = 'admin/wireless?form=wlan', rest = '', raw = null, web = null;
       function no(text) { return { ok: false, text: text }; }
       function kept(name) { try { return JSON.parse(Lab.kept(name) || 'null'); } catch (e) { return null; } }
       function keep(name, value) { Lab.keep(name, value ? JSON.stringify(value) : null); }
@@ -2981,7 +3034,7 @@ var CODES = [
         return seen.map(function (x) { return '«' + x + '»'; }).join(' و');
       }
       function read() {
-        var d = decoData(Lab.decoRaw(WLAN, { operation: 'read' }, false)), all = {};
+        var d = decoData(web ? web.ask(WLAN, { operation: 'read' }).o : Lab.decoRaw(WLAN, { operation: 'read' }, false)), all = {};
         if (!d) return null;
         // What must stay as it is: everything but the name and key of the home network.
         raw = d;
@@ -3025,71 +3078,79 @@ var CODES = [
       if (any(now, function (x, key) { return key.length < 8; })) return no('الشبكة بلا رمز الآن. فعّل الحماية من تطبيق Deco أولاً.' + KEPT);
       if (same(now, to)) return { ok: true, value: 'هذا هو الاسم والرمز الموجودان الآن.' + KEPT };
 
-      // The home network as it was read, with the new name and key in it; alone, or inside the whole answer.
-      function order(whole) {
-        var p = {};
-        if (whole) p = JSON.parse(JSON.stringify(raw));
-        bands(to).forEach(function (k) {
-          var host = JSON.parse(JSON.stringify(raw[k].host));
-          host.ssid = code(to.all[k][0]);
-          host.password = code(to.all[k][1]);
-          Lab.secret(host.password);
-          if (whole) p[k].host = host; else p[k] = { host: host };
-        });
-        return p;
-      }
-      // What the Deco's own page says about its Wi-Fi order, for the report.
+      // The home network as it was read, with the new name and key in it.
+      var params = {};
+      bands(to).forEach(function (k) {
+        var host = JSON.parse(JSON.stringify(raw[k].host));
+        host.ssid = code(to.all[k][0]);
+        host.password = code(to.all[k][1]);
+        Lab.secret(host.password);
+        params[k] = { host: host };
+      });
+      // Whether the Deco's own page changes the Wi-Fi or only shows it: each place in its scripts that speaks of it.
       function look() {
-        var base = 'https://' + env.host, n = 0;
-        ['basic/wireless', 'wireless', 'advanced/wireless', 'basic/wifi', 'basic/networkMap', 'networkMap'].forEach(function (dir) {
-          ['models', 'controllers'].forEach(function (part) {
-            var path = '/webpages/modules/' + dir + '/' + part + '.js', a = null;
-            if (n >= 4) return;
-            try { a = Lab.http('GET', base + path, { 'Referer': base + '/' }); } catch (e) { return; }
-            if (Number(a.code) !== 200 || !/wlan|ssid/i.test(a.body || '') || /<html/i.test(a.body)) return;
-            n++;
-            Lab.log('DECO WIFI FILE ' + path + ' ' + a.body.length + ': ' + readable(a.body).slice(0, 4000));
-          });
+        var base = 'https://' + env.host, files = [], seen = {}, n = 0;
+        function get(path) {
+          if (seen[path]) return '';
+          seen[path] = 1;
+          try { var a = Lab.http('GET', base + path, { 'Referer': base + '/webpages/index.html' }); return Number(a.code) === 200 ? a.body || '' : ''; } catch (e) { return ''; }
+        }
+        var home = get('/webpages/index.html'), m, re = /src\s*=\s*["']([^"'?]+\.js)/ig;
+        while ((m = re.exec(home))) files.push(m[1].charAt(0) === '/' ? m[1] : '/webpages/' + m[1].replace(/^\.\//, ''));
+        ['networkMap/mapRouter', 'mapRouter', 'networkMap/wirelessInfo', 'networkMap/mapInternet'].forEach(function (x) {
+          ['models', 'controllers'].forEach(function (y) { files.push('/webpages/modules/' + x + '/' + y + '.js'); });
         });
-        if (!n) Lab.log('DECO WIFI its page has no Wi-Fi file where it was looked for');
+        files.slice(0, 30).forEach(function (path) {
+          var body = get(path), rule = /form=wlan|wirelessInfoModel"|modules\/[\w\/]*(?:wireless|wifi)[\w\/]*/ig, end = 0, x, k = 0;
+          while (k < 3 && n < 12 && (x = rule.exec(body))) {
+            if (x.index < end) continue;
+            end = x.index + 350; k++; n++;
+            Lab.log('DECO WIFI PAGE ' + path + ': ' + readable(body.slice(Math.max(0, x.index - 250), end)));
+          }
+        });
+        Lab.log('DECO WIFI PAGE files ' + files.length + ' places ' + n + ' first page ' + home.length);
       }
 
       // Written before the order, in case the phone is cut off: the way back, and what to look for afterwards.
-      var rest0 = rest, forms = [order(false), order(true)], said = [], out = false, lost = false, taken = false;
+      var rest0 = rest, out = false, lost = false, answer = '', why = '';
+      Lab.progress('يدخل إلى الديكو');
+      try { web = DecoWeb(env); } catch (e) { web = null; Lab.log('DECO WIFI own sign-in: ' + String(e.message).slice(0, 120)); }
+      if (!web) return no('لم أستطع فتح دخول خاص إلى الديكو، فلم أرسل الأمر.' + KEPT + ' أرسل تقرير هذه المحاولة.');
       keep('wifi-old', now);
       keep('wifi-new', { ssid: to.ssid, sign: sign(to) });
-      function done() {
-        return { ok: true, value: 'تغيّر الاسم إلى ' + names(to) + ' مع الرمز المطلوب، وقرأت ذلك من الديكو بعد الحفظ.' + (rest !== rest0 ? '\nتنبيه: تغيّر إعداد آخر في الواي فاي أيضاً. أرسل تقرير هذه المحاولة.' : '') };
-      }
-      for (var f = 0; f < forms.length && !taken && !out; f++) {
-        Lab.progress(f ? 'يجرب الشكل الثاني للأمر' : 'يرسل الاسم والرمز');
-        var answer = '';
-        // Each form is sent once and never repeated.
-        try {
-          var a = Lab.decoRaw(WLAN, { operation: 'write', params: forms[f] }, false) || {};
-          answer = a.success === true ? '0' : String(a.error_code);
-        } catch (e) { out = lost = true; answer = String(e.message).slice(0, 80); }
-        said.push(answer);
-        Lab.log('DECO WIFI ' + want + ' form ' + (f + 1) + ' -> ' + answer);
-        taken = answer === '0';
-        for (var i = 0; i < (taken ? 4 : 2) && !out; i++) {
-          Lab.sleep(3000);
-          var seen = null;
-          try { seen = read(); } catch (e) { out = true; }
-          if (seen && sign(seen) === sign(to)) return done();
-          // Changed, but not to what was asked: nothing more is sent.
-          if (seen && sign(seen) !== sign(now)) return no('تغيّر اسم الشبكة أو رمزها إلى غير المطلوب. في الديكو الآن: ' + names(seen) + '. أرسل تقرير هذه المحاولة.');
-          if (!taken && !seen) out = true;
+      Lab.progress('يرسل الاسم والرمز');
+      // Sent once and never repeated.
+      try {
+        var a = web.ask(WLAN, { operation: 'write', params: params }), o = a.o || {};
+        answer = a.code === 200 && (o.success === true || Number(o.error_code) === 0) ? '0' : String(o.error_code === undefined ? a.code : o.error_code);
+        if (answer !== '0') why = readable(a.text || (a.o ? JSON.stringify(a.o) : '')).replace(/[<>]/g, ' ').trim();
+      } catch (e) { out = lost = true; answer = String(e.message).slice(0, 80); }
+      var taken = answer === '0';
+      for (var i = 0; i < (taken ? 4 : 2) && !out; i++) {
+        Lab.sleep(3000);
+        var seen = null;
+        try { seen = read(); } catch (e) { out = true; }
+        if (seen && sign(seen) === sign(to)) {
+          Lab.log('DECO WIFI ' + want + ' -> ' + answer);
+          return { ok: true, value: 'تغيّر الاسم إلى ' + names(to) + ' مع الرمز المطلوب، وقرأت ذلك من الديكو بعد الحفظ.' + (rest !== rest0 ? '\nتنبيه: تغيّر إعداد آخر في الواي فاي أيضاً. أرسل تقرير هذه المحاولة.' : '') };
         }
+        // Changed, but not to what was asked: nothing more is sent.
+        if (seen && sign(seen) !== sign(now)) return no('تغيّر اسم الشبكة أو رمزها إلى غير المطلوب. في الديكو الآن: ' + names(seen) + '. أرسل تقرير هذه المحاولة.');
+        if (!taken && !seen) out = true;
       }
       var then = ' اتصل الآن بشبكة ' + names(to) + ' بالرمز ' + (want === 'restore' ? 'القديم' : 'الجديد') + '، ثم اضغط «تأكيد التغيير». قد تتأخر قطع الديكو الأخرى دقيقة أو دقيقتين.';
-      if (lost || (out && !taken)) return no('أُرسل، بانتظار التأكيد: انقطع الاتصال بالديكو قبل أن أعرف النتيجة.' + then + ' إذا لم تظهر الشبكة، فابحث عن الاسم السابق.');
+      if (lost || (out && !taken)) {
+        Lab.log('DECO WIFI ' + want + ' -> ' + answer + ' ' + why.slice(0, 1500));
+        return no('أُرسل، بانتظار التأكيد: انقطع الاتصال بالديكو قبل أن أعرف النتيجة.' + then + ' إذا لم تظهر الشبكة، فابحث عن الاسم السابق.');
+      }
       if (out) return { ok: true, value: 'قبل الديكو التغيير، وانقطع الواي فاي كما هو متوقع.' + then };
       if (taken) return no('قبل الديكو الأمر، لكن الاسم والرمز لم يتغيرا بعد عند القراءة. انتظر دقيقة ثم اضغط «تأكيد التغيير».');
       keep('wifi-new', last && last.sign === sign(now) ? last : null);
       keep('wifi-old', before);
       look();
-      return no('رفض الديكو الأمر بالشكلين (' + said.map(function (x) { return /^-?\d+$/.test(x) ? x : 'خطأ داخلي'; }).join('، ') + '). قرأت منه بعدها: الشبكة ما زالت ' + names(now) + ' ولم يتغير شيء. أرسل تقرير هذه المحاولة.');
+      // Last in the log, where a long report keeps it.
+      Lab.log('DECO WIFI ' + want + ' -> ' + answer + ', it says: ' + (why ? why.slice(0, 1500) : '(لم يُفتح الرد)'));
+      return no('رفض الديكو الأمر (' + answer + ')، وقرأت منه بعدها: الشبكة ما زالت ' + names(now) + ' ولم يتغير شيء. أرسل تقرير هذه المحاولة.\nما قاله الديكو: ' + (why ? why.slice(0, 500) : 'لم أستطع فتح رده.'));
     }
   },
   {
