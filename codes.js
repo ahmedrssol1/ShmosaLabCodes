@@ -21,7 +21,7 @@
 // The reply can carry rows: [{ title, text, button, want, confirm }], firmware, and address (the device's own on the internet side).
 // undo: the want that takes a change back. keep('backup:' + step, ...) makes «إرجاع» appear for that step; what is kept is encrypted.
 // A change that was sent must be read back before it is called done: a code is never run a second time by itself.
-var CODES_VERSION = '92';
+var CODES_VERSION = '93';
 // Raised together with Codes.BUILD when the screens change, so an older app says that it needs a new build.
 var LAB_BUILD = 15;
 
@@ -1320,12 +1320,18 @@ function onuAddress(env) {
   try { info = (/\bV\d{1,3}R\d{1,3}C\d{1,3}\w*/.exec(onu.page('/html/ssmp/deviceinfo/deviceinfo.asp').replace(/\\x2e/gi, '.')) || [])[0] || ''; } catch (e) { }
   if (!line) { var r = onuNo('لم أجد خط اشتراك واحداً داخل هذا الجهاز.'); r.firmware = info; return r; }
   var ip = line.ip, kind = !line.up || !ip || /^(0\.|169\.254\.)/.test(ip) ? '' : /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(ip) ? 'خاص من الشركة (CGNAT): لا يُفتح من الإنترنت' : /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(ip) ? 'خاص: لا يُفتح من الإنترنت' : 'عام';
-  // The company is known from the part of the subscription's name after the "@", when there is one.
-  var isp = (/@([a-z0-9][a-z0-9.\-]{1,40})$/i.exec(line.fields.Username || '') || [])[1] || '';
+  // Who the line comes from, where the device itself tells it: after the "@" of the subscription's name, in the
+  // address of the company's server, or the name of the machine that answers the sign-in. From build 16 on the lab
+  // asks outside first and falls back to this.
+  var isp = (/@([a-z0-9][a-z0-9.\-]{1,40})$/i.exec(line.fields.Username || '') || [])[1] || '', from = isp ? 'من اليوزر' : '';
+  if (!isp) {
+    try { onu.calls(onu.page('/html/ssmp/tr069/tr069.asp')).forEach(function (c) { c.args.forEach(function (a) { var h = /^https?:\/\/(?:[^@\/]*@)?([a-z0-9.\-]+)/i.exec(a); if (!isp && h && /[a-z]/i.test(h[1]) && h[1].indexOf('.') > 0) { isp = h[1]; from = 'من رابط السيرفر'; } }); }); } catch (e) { }
+  }
+  if (!isp) Object.keys(line.fields).forEach(function (k) { if (!isp && /AC_?Name$/i.test(k) && /[a-z]{2}/i.test(line.fields[k])) { isp = line.fields[k].slice(0, 40); from = 'اسم جهاز الشركة'; } });
   var model = (/\bproductName\s*=\s*['"]([\w\-]{3,20})['"]/i.exec(onu.page('/html/bbsp/common/wan_list_info.asp')) || [])[1] || '';
-  var more = '\nشركة الإنترنت: ' + (isp || 'غير مكتوبة في الجهاز') + onu.company(lines, line).map(function (w) { return '\nخط الشركة: ' + onu.tell(w); }).join('') + (model ? '\nالموديل المكتوب في الجهاز: ' + model : '');
-  if (!kind) return { ok: false, text: 'الخط غير متصل، أو بلا عنوان.' + more, firmware: info };
-  return { ok: true, value: 'الخط متصل. عنوان ' + kind + '. نوع الخدمة ' + line.type + '.' + more, address: ip, firmware: info };
+  var more = (env.build >= 16 ? '' : '\nشركة الإنترنت: ' + (isp ? isp + ' (' + from + ')' : 'غير مكتوبة في الجهاز')) + onu.company(lines, line).map(function (w) { return '\nخط الشركة: ' + onu.tell(w); }).join('') + (model ? '\nالموديل المكتوب في الجهاز: ' + model : '');
+  if (!kind) return { ok: false, text: 'الخط غير متصل، أو بلا عنوان.' + more, firmware: info, provider: isp ? isp + ' (' + from + ')' : '' };
+  return { ok: true, value: 'الخط متصل. عنوان ' + kind + '. نوع الخدمة ' + line.type + '.' + more, address: ip, firmware: info, provider: isp ? isp + ' (' + from + ')' : '' };
 }
 
 // Restarts a Huawei ONU or ONT by the order that its own pages carry. Only the order named ResetBoard is ever sent:
