@@ -21,7 +21,7 @@
 // The reply can carry rows: [{ title, text, button, want, confirm }], firmware, and address (the device's own on the internet side).
 // undo: the want that takes a change back. keep('backup:' + step, ...) makes «إرجاع» appear for that step; what is kept is encrypted.
 // A change that was sent must be read back before it is called done: a code is never run a second time by itself.
-var CODES_VERSION = '94';
+var CODES_VERSION = '95';
 // Raised together with Codes.BUILD when the screens change, so an older app says that it needs a new build.
 var LAB_BUILD = 15;
 
@@ -1162,6 +1162,13 @@ function onuService(env) {
     found = Object.keys(found);
     Lab.log('ONU service names ' + found.join(' '));
     bind = found.length === 1 ? found[0] : '';
+    // Or in two parts, as in the HG8120C: stSpecParaArray(nodePrefix+'X_HW_SERVICELIST',ServiceList, 1). The first part is
+    // "GROUP_a_y." for a new line and "y." for one that is there, which the page sends to complex.cgi?y=<the line>.
+    if (!found.length) {
+      var half = /\w+\s*\+\s*["'](X_HW_SERVICELIST)["']\s*,/.exec(whole);
+      if (half && /complex\.cgi\?y=["']\s*\+\s*Wan\.domain/i.test(whole)) bind = 'y.' + half[1];
+      Lab.log('ONU service name in two parts: ' + (bind || 'no') + ' | ' + (whole.match(/\bnodePrefix\s*=[^;\n]{0,80}/g) || []).join(' || ').slice(0, 400));
+    }
   }
   if (!/^y\.\w+$/.test(bind || '')) {
     Lab.log('ONU wan scripts ' + Object.keys(onu.pages).map(function (p) { return p + ' ' + onu.pages[p].length; }).join(' ; ').slice(0, 2500));
