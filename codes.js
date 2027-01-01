@@ -21,7 +21,7 @@
 // The reply can carry rows: [{ title, text, button, want, confirm }], firmware, and address (the device's own on the internet side).
 // undo: the want that takes a change back. keep('backup:' + step, ...) makes «إرجاع» appear for that step; what is kept is encrypted.
 // A change that was sent must be read back before it is called done: a code is never run a second time by itself.
-var CODES_VERSION = '91';
+var CODES_VERSION = '92';
 // Raised together with Codes.BUILD when the screens change, so an older app says that it needs a new build.
 var LAB_BUILD = 15;
 
@@ -1081,6 +1081,7 @@ function HuaweiOnu(env) {
       if (f.Password) Lab.secret(f.Password);
       return o;
     });
+    Lab.log('ONU lines ' + out.map(function (w) { return w.cls + ' ' + w.domain.replace(/^.*WANConnectionDevice\./, '') + ' ' + w.type + ' vlan ' + w.fields.VlanId + (w.up ? ' up' : ' down') + (w.routed ? ' routed' : ''); }).join(' ; '));
     out.only = /var\s+Tr069WanOnlyRead\s*=\s*["']?1/.test(list);
     out.ports = self.calls(list).filter(function (c) { return c.args.some(function (a) { return /\b(?:LAN|SSID)\d/i.test(a); }); }).map(function (c) { return c.args.join('|'); }).sort().join('\n');
     return out;
@@ -1090,6 +1091,9 @@ function HuaweiOnu(env) {
     var found = lines.filter(function (w) { return w.cls === 'WanPPP' && w.routed && /INTERNET/.test(w.type); });
     return found.length === 1 ? found[0] : null;
   };
+  // The other lines that carry the server's service: usually the company's own, which the lab never changes.
+  self.company = function (lines, line) { return lines.filter(function (w) { return w !== line && /TR069/.test(w.type); }); };
+  self.tell = function (w) { return w.type + (w.fields.VlanId ? '، VLAN ' + w.fields.VlanId : '') + '، ' + (w.up ? 'متصل' : 'غير متصل'); };
   self.id = function (line) { return Lab.md5(line.fields.Username + '|' + line.domain).slice(0, 12); };
   return self;
 }
@@ -1097,14 +1101,17 @@ function onuNo(text) { return { ok: false, text: text }; }
 function onuOld(env) { return env.build >= 15 ? null : onuNo('تحتاج هذه الخطوة المختبر 15. لم يتغير شيء.'); }
 
 // The service type of the internet line, and nothing else of it: the page would send the whole line with the
-// subscription's password, which it shows only encrypted, so the one field is sent alone. want: read, change, restore.
+// subscription's password, which it shows only encrypted, so the one field is sent alone. want: read, change, restore,
+// and convert: the same change when another line, the company's, already carries TR069. That line is never written to.
+// Huawei's page allows TR069 on one line only ("OnlyOneTr069Wan"); whether the device does too is not known yet.
 function onuService(env) {
   var old = onuOld(env); if (old) return old;
   var want = env.want || 'change', KEY = 'backup:نوع الخدمة', onu = HuaweiOnu(env), lines = onu.lines(), line = onu.main(lines);
   if (!lines.length) return onuNo('لم أجد خطوط الإنترنت في صفحات هذا الجهاز، ولم يتغير شيء.');
   if (!line) return onuNo('لم أجد خط اشتراك واحداً داخل هذا الجهاز (وجدت ' + lines.length + ')، فلم أغيّر شيئاً.');
   var f = line.fields, WATCH = ['Username', 'VlanId', 'MultiVlanID', 'Pri8021', 'PriPolicy', 'DefaultPri', 'NATEnable', 'X_HW_NatType', 'DialMode', 'ConnectionControl', 'IPv4Enable', 'IPv6Enable', 'MaxMRUSize', 'X_HW_LowerLayers'];
-  if (want === 'read') return { ok: true, value: 'نوع الخدمة ' + line.type + '، والخط ' + (line.up ? 'متصل' : 'غير متصل') };
+  var company = onu.company(lines, line), rest = lines.filter(function (w) { return w !== line; });
+  if (want === 'read') return { ok: true, value: 'نوع الخدمة ' + line.type + '، والخط ' + (line.up ? 'متصل' : 'غير متصل') + company.map(function (w) { return '\nخط الشركة: ' + onu.tell(w); }).join('') };
   // Without these it could not be told afterwards that the rest of the line stayed as it was.
   var missing = ['Username', 'VlanId', 'ServiceList'].filter(function (k) { return !f[k] || /^\*+$/.test(f[k]); });
   if (missing.length) return onuNo('لم أستطع قراءة كل إعدادات الخط (' + missing.join('، ') + ')، فلم أغيّر شيئاً.');
@@ -1118,9 +1125,14 @@ function onuService(env) {
     if (/TR069/.test(line.type)) return { ok: true, value: 'نوع الخدمة ' + line.type + '، وكان كذلك قبل المحاولة. السيرفر يستطيع العمل عليه.' };
     to = { INTERNET: 'TR069_INTERNET', VOIP_INTERNET: 'TR069_VOIP_INTERNET' }[line.type];
     if (!to) return onuNo('نوع الخدمة الآن ' + line.type + '، ولا أعرف ما يقابله مع السيرفر. لم يتغير شيء.');
-    if (lines.some(function (w) { return w !== line && /TR069/.test(w.type); })) return onuNo('يوجد خط آخر في الجهاز مخصص للسيرفر، ولا يقبل الجهاز اثنين. لم يتغير شيء.');
     if (lines.only) return onuNo('هذا الجهاز يقفل الخط بعد إضافة TR069 إليه، فلا أستطيع إرجاعه. لم يتغير شيء.');
     if (!line.up) return onuNo('خط الإنترنت غير متصل الآن. شغّل الإنترنت أولاً، حتى أتأكد بعد التغيير أنه عاد. لم يتغير شيء.');
+    if (company.length && want !== 'convert') {
+      var both = 'خط المشترك: ' + onu.tell(line) + company.map(function (w) { return '\nخط الشركة: ' + onu.tell(w); }).join('');
+      var ask = onuNo('لم يتغير شيء بعد. في الجهاز خط آخر للسيرفر:\n' + both + '\nاضغط «تحويل» لتغيير خط المشترك وحده.');
+      ask.offer = { title: 'تحويل خط المشترك', text: both + '\n\nيصير خط المشترك ' + to + '، ويبقى خط الشركة كما هو.\n• قد ينقطع الإنترنت لحظات.\n• صفحة هواوي لا تسمح بالاثنين معاً، فقد يرفض الجهاز، وعندها لا يتغير شيء.\n• السيرفر المسجّل لا يتغير.', button: 'تحويل', want: 'convert' };
+      return ask;
+    }
   }
   function clear() { delete saved[id]; Lab.keep(KEY, Object.keys(saved).length ? JSON.stringify(saved) : null); }
   if (to === line.type) { clear(); return { ok: true, value: 'نوع الخدمة ' + to + ' كما كان، فلم يلزم تغيير.' }; }
@@ -1136,27 +1148,36 @@ function onuService(env) {
   if (want !== 'restore' && !saved[id]) { saved[id] = line.type; Lab.keep(KEY, JSON.stringify(saved)); }
   var back = { title: 'إرجاع نوع الخدمة', text: 'النوع القديم: ' + (saved[id] || '') + '\nيُرسل وحده، وقد ينقطع الإنترنت لحظات.', button: 'إرجاع', want: 'restore' };
   Lab.progress('يغيّر نوع الخدمة إلى ' + to);
+  // What became different in the lines that were not written to.
+  function moved(list) {
+    return rest.filter(function (w) {
+      var x = list.filter(function (y) { return y.domain === w.domain; })[0];
+      return !x || x.type !== w.type || x.fields.VlanId !== w.fields.VlanId || (w.up && !x.up);
+    });
+  }
   var fields = {}; fields[bind] = to;
   var code = onu.send('/html/bbsp/wan/complex.cgi?y=' + line.domain + '&RequestFile=html/bbsp/wan/confirmwancfginfo.html', fields, token), now = null, all = null;
   for (var i = 0; i < 18; i++) {
     Lab.sleep(5000);
     try { all = onu.lines(true); now = all.filter(function (w) { return w.domain === line.domain; })[0] || null; } catch (e) { Lab.log('ONU read again: ' + e.message); now = null; }
-    if (now && now.type === to && now.up) break;
+    if (now && now.type === to && now.up && !moved(all).length) break;
     // Still the old type after some readings: it was not taken.
     if (now && now.type === line.type && i >= 3) break;
     Lab.progress(now && now.type === to ? 'تغيّر النوع، ينتظر رجوع الإنترنت' : 'ينتظر رد الجهاز');
   }
   function bad(text) { var r = onuNo(text); if (want !== 'restore') r.offer = back; return r; }
   if (!now) return bad('أُرسل التغيير (' + code + ')، ولم أستطع قراءة الخط بعده. تأكد من صفحة الجهاز، أو اضغط «إرجاع».');
-  if (now.type === line.type) { if (want !== 'restore') clear(); return onuNo('لم يقبل الجهاز تغيير النوع وحده (' + code + '). بقي ' + now.type + '، ولم أرسل شيئاً آخر.'); }
+  if (now.type === line.type) { if (want !== 'restore') clear(); return onuNo('لم يقبل الجهاز تغيير النوع وحده (' + code + '). بقي ' + now.type + '، ولم أرسل شيئاً آخر.' + (company.length ? ' السبب المرجح أن الجهاز لا يقبل السيرفر على خطين معاً. خط الشركة كما هو.' : '')); }
   var changed = WATCH.filter(function (k) { return f[k] !== undefined && now.fields[k] !== f[k]; });
   if (f.Password && !now.fields.Password) changed.push('Password');
   if (lines.ports !== all.ports) changed.push('ربط المنافذ');
+  var hit = moved(all);
+  if (hit.length) return bad('صار خط المشترك ' + now.type + '، لكن تأثر خط آخر: ' + hit.map(onu.tell).join(' ؛ ') + ' (هذا وضعه قبل التغيير). اضغط «إرجاع»، ثم اقرأ الخطين من جديد.');
   if (now.type !== to) return bad('صار نوع الخدمة ' + now.type + ' بدل ' + to + '.');
   if (changed.length) return bad('تغيّر النوع، لكن تغيّر معه: ' + changed.join('، ') + '. اضغط «إرجاع»، وتأكد من صفحة WAN.');
   if (!now.up) return bad('تغيّر النوع إلى ' + to + '، لكن الإنترنت لم يعد خلال دقيقة ونصف. انتظر قليلاً أو اضغط «إرجاع».');
   if (want === 'restore') clear();
-  return { ok: true, value: 'نوع الخدمة الآن ' + to + (want === 'restore' ? ' كما كان' : '') + '. الإنترنت متصل، ولم يتغير اليوزر ولا VLAN' + (lines.ports ? ' ولا ربط المنافذ' : '') + '. قرأت ذلك من الجهاز بعد الحفظ.' + (lines.ports ? '' : '\nلم أجد ربط المنافذ في الصفحات، فلم أتأكد منه.') };
+  return { ok: true, value: 'نوع الخدمة الآن ' + to + (want === 'restore' ? ' كما كان' : '') + '. الإنترنت متصل، ولم يتغير اليوزر ولا VLAN' + (company.length ? ' ولا خط الشركة' : '') + (lines.ports ? ' ولا ربط المنافذ' : '') + '. قرأت ذلك من الجهاز بعد الحفظ.' + (lines.ports ? '' : '\nلم أجد ربط المنافذ في الصفحات، فلم أتأكد منه.') };
 }
 
 // The TR-069 server of an ONU. It works only on a line whose service type has TR069 in it. want: '' or 'replace', 'off', 'read'.
@@ -1182,10 +1203,11 @@ function onuServer(env) {
     if (!/^https?:\/\/[^\s\/]+\S*$/i.test(to.url || '')) return onuNo('لم تكتب رابط السيرفر بعد، وهذا ليس عطلاً. اكتبه مرة واحدة في «السيرفر». لم يتغير شيء.');
     var line = onu.main(onu.lines());
     if (!line) return onuNo('لم أجد خط اشتراك واحداً داخل هذا الجهاز، فلم أغيّر شيئاً.');
-    if (!/TR069/.test(line.type)) return onuNo('نوع الخدمة ' + line.type + ' لا يسمح للسيرفر بالعمل. غيّر «نوع الخدمة» أولاً. لم يتغير شيء.');
+    if (!/TR069/.test(line.type)) return onuNo('خط المشترك نوعه ' + line.type + ' ولا يعمل عليه السيرفر. غيّر «نوع الخدمة» أولاً. لم يتغير شيء.' +
+      onu.company(onu.lines(), line).map(function (w) { return '\nخط الشركة: ' + onu.tell(w); }).join('') + '\nالسيرفر المسجّل الآن: ' + (now.URL ? site(now.URL) : 'لا يوجد'));
     if (now.URL && now.URL !== to.url && !(kept && kept.wrote === now.URL) && want !== 'replace') {
       var ask = onuNo('يوجد سيرفر آخر مسجّل في الجهاز: ' + site(now.URL) + '. لم يتغير شيء.');
-      ask.offer = { title: 'تبديل السيرفر', text: 'المسجّل الآن: ' + site(now.URL) + '\nقد يكون للشركة. الجديد: ' + site(to.url) + '\nيُحفظ القديم لـ«إلغاء الربط»، لكن باسورده لا يظهر فلا يمكن إرجاعه.', button: 'تبديل', want: 'replace' };
+      ask.offer = { title: 'تبديل السيرفر', text: 'المسجّل الآن: ' + site(now.URL) + '\nقد يكون للشركة، وفي الجهاز سيرفر واحد فقط، فتتوقف إدارتها للأونيو بعد التبديل.\nالجديد: ' + site(to.url) + '\nيُحفظ القديم لـ«إلغاء الربط»، لكن باسورده لا يظهر فلا يمكن إرجاعه.', button: 'تبديل', want: 'replace' };
       return ask;
     }
     next = { EnableCWMP: '1', PeriodicInformEnable: '1', PeriodicInformInterval: '300', URL: to.url, Username: to.user || '' };
@@ -1230,14 +1252,25 @@ function onuRemote(env, want) {
   var KEY = 'onu-remote', BASE = 'InternetGatewayDevice.X_HW_Security.AclServices.WanAccess', PATH = '/html/bbsp/wanacl/wanacl.asp', onu = HuaweiOnu(env);
   var line = onu.main(onu.lines());
   if (!line) return onuNo('لم أجد خط اشتراك واحداً داخل هذا الجهاز، ولم يتغير شيء.');
-  var page = onu.page(PATH, true), more = (page.match(/src\s*=\s*["'][^"']*acl[^"']*\.(?:asp|js)/gi) || []).map(function (s) {
-    var p = s.replace(/^[^"']*["']/, '').replace(/[?#].*$/, '');
-    return p[0] === '/' ? p : '/html/bbsp/' + (/^\.\.\//.test(p) ? p.replace(/^(\.\.\/)+/, '') : 'wanacl/' + p);
-  }), cls = null, names = [];
+  // The list of rules, or only its class, can be in any of the scripts that the page loads.
+  var page = onu.page(PATH, true), more = [], cls = null, names = [], tried = [];
+  function full(src) {
+    if (/^(?:https?:)?\/\//i.test(src)) return '';
+    var parts = src[0] === '/' ? [] : ['html', 'bbsp', 'wanacl'];
+    src.replace(/[?#].*$/, '').split('/').forEach(function (x) { if (x === '..') parts.pop(); else if (x && x !== '.') parts.push(x); });
+    return '/' + parts.join('/');
+  }
+  (page.match(/<script\b[^>]*\bsrc\s*=\s*["'][^"']+["']/gi) || []).map(function (x) { return full(/src\s*=\s*["']([^"']+)["']/i.exec(x)[1]); }).forEach(function (p) {
+    if (!/^\/html\/.*\.(?:asp|js|cus)$/i.test(p) || /\/wan_list(?:_info)?\.asp$/i.test(p) || tried.length >= 15) return;
+    tried.push(p);
+    if (/WanAccessItemClass|AclServices\.WanAccess/.test(onu.page(p))) more.push(p);
+  });
   function all(fresh) { return onu.page(PATH, fresh) + '\n' + more.map(function (p) { return onu.page(p, fresh); }).join('\n'); }
   var text = all(false), re = /function\s+(\w+)\s*\(([^)]*)\)/g, m;
   while ((m = re.exec(text))) if (/WanName/i.test(m[2]) && /Protocol/i.test(m[2])) { names = m[2].split(',').map(function (x) { return x.trim(); }); cls = m[1]; break; }
-  if (!cls) { Lab.log('ONU acl classes ' + (text.match(/function\s+\w+\s*\([^)]*\)/g) || []).join(' ; ').slice(0, 1500)); return onuNo('لم أجد قائمة الإدارة عن بعد كما أعرفها في هذا الجهاز، ولم يتغير شيء. أرسل تقريره.'); }
+  // The page itself makes one as (place, on, protocol, line, from), when the class is written without such names.
+  if (!cls && (m = /function\s+WanAccessItemClass\s*\(([^)]*)\)/.exec(text)) && m[1].split(',').length === 5) { cls = 'WanAccessItemClass'; names = ['domain', 'Enable', 'Protocol', 'WanName', 'SrcIPPrefix']; }
+  if (!cls) { Lab.log('ONU acl scripts ' + tried.join(' ') + ' | with rules ' + more.join(' ')); Lab.log('ONU acl data ' + readable((/function\s+GetWanAclData[\s\S]{0,900}/.exec(text) || [''])[0]) + ' | uses ' + (text.match(/.{0,120}new\s+WanAcc[^;]{0,200}/g) || []).slice(0, 4).join(' || ')); Lab.log('ONU acl classes ' + (text.match(/function\s+\w+\s*\([^)]*\)/g) || []).join(' ; ').slice(0, 1500)); return onuNo('لم أجد قائمة الإدارة عن بعد كما أعرفها في هذا الجهاز، ولم يتغير شيء. أرسل تقريره.'); }
   function rules(t) {
     return onu.calls(t).filter(function (c) { return c.args[0].indexOf(BASE + '.') === 0; }).map(function (c) {
       var o = { domain: c.args[0] };
@@ -1253,7 +1286,8 @@ function onuRemote(env, want) {
   var kind = /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|^10\.|^192\.168\.|^172\.(1[6-9]|2\d|3[01])\./.test(line.ip) ? ' عنوان هذا الخط خاص من الشركة، فلا تُفتح الصفحة من أي مكان، بل من شبكة الشركة فقط إن سمحت.' : '';
   function state(list) { return list.length ? 'مفتوحة (HTTP)' + (list.some(function (r) { return !r.from; }) ? ' لكل العناوين' : ' لعناوين محددة') : 'مغلقة'; }
   if (want === 'read') return { ok: true, value: 'الإدارة عن بعد ' + state(web) + '.' + kind };
-  var token = onu.token(page);
+  // Read again: the page's token is for its last reading.
+  var token = onu.token(onu.page(PATH, true));
   if (!token) return onuNo('لم أجد رمز الحفظ في صفحة الجهاز، فلم أرسل شيئاً.');
   var fields = {};
   if (want === 'close') {
@@ -1286,8 +1320,12 @@ function onuAddress(env) {
   try { info = (/\bV\d{1,3}R\d{1,3}C\d{1,3}\w*/.exec(onu.page('/html/ssmp/deviceinfo/deviceinfo.asp').replace(/\\x2e/gi, '.')) || [])[0] || ''; } catch (e) { }
   if (!line) { var r = onuNo('لم أجد خط اشتراك واحداً داخل هذا الجهاز.'); r.firmware = info; return r; }
   var ip = line.ip, kind = !line.up || !ip || /^(0\.|169\.254\.)/.test(ip) ? '' : /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(ip) ? 'خاص من الشركة (CGNAT): لا يُفتح من الإنترنت' : /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(ip) ? 'خاص: لا يُفتح من الإنترنت' : 'عام';
-  if (!kind) return { ok: false, text: 'الخط غير متصل، أو بلا عنوان.', firmware: info };
-  return { ok: true, value: 'الخط متصل. عنوان ' + kind + '. نوع الخدمة ' + line.type + '.', address: ip, firmware: info };
+  // The company is known from the part of the subscription's name after the "@", when there is one.
+  var isp = (/@([a-z0-9][a-z0-9.\-]{1,40})$/i.exec(line.fields.Username || '') || [])[1] || '';
+  var model = (/\bproductName\s*=\s*['"]([\w\-]{3,20})['"]/i.exec(onu.page('/html/bbsp/common/wan_list_info.asp')) || [])[1] || '';
+  var more = '\nشركة الإنترنت: ' + (isp || 'غير مكتوبة في الجهاز') + onu.company(lines, line).map(function (w) { return '\nخط الشركة: ' + onu.tell(w); }).join('') + (model ? '\nالموديل المكتوب في الجهاز: ' + model : '');
+  if (!kind) return { ok: false, text: 'الخط غير متصل، أو بلا عنوان.' + more, firmware: info };
+  return { ok: true, value: 'الخط متصل. عنوان ' + kind + '. نوع الخدمة ' + line.type + '.' + more, address: ip, firmware: info };
 }
 
 // Restarts a Huawei ONU or ONT by the order that its own pages carry. Only the order named ResetBoard is ever sent:
@@ -4164,6 +4202,8 @@ var HOW = [
 // Steps that a type does not offer at all, so they do not count against it:
 // { kind: 'router', devices: /deco/i, step: '...' }
 var SKIP = [
+  // An ONU only gives the line to a router; the Wi-Fi is the router's, or an ONT's.
+  { kind: 'onu', devices: /^ONU\b/i, step: 'أجهزة الواي فاي' },
   // Its system page does not ask for a new version as the AC8's does, and the search is answered with nothing.
   { kind: 'router', devices: /tenda\s*f3\b/i, step: 'التحديث' },
   // Only by its own button, never in a quick check.
