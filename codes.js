@@ -21,7 +21,7 @@
 // The reply can carry rows: [{ title, text, button, want, confirm }], firmware, and address (the device's own on the internet side).
 // undo: the want that takes a change back. keep('backup:' + step, ...) makes «إرجاع» appear for that step; what is kept is encrypted.
 // A change that was sent must be read back before it is called done: a code is never run a second time by itself.
-var CODES_VERSION = '96';
+var CODES_VERSION = '97';
 // Raised together with Codes.BUILD when the screens change, so an older app says that it needs a new build.
 var LAB_BUILD = 15;
 
@@ -1242,12 +1242,13 @@ function onuServer(env) {
   [typed, open(now), kept && kept.before.Password].forEach(function (x) { if (x) Lab.secret(x); });
   // Whose setting the lab put its own in the place of, or what is there now when it is not the lab's.
   var ours = !!kept && now.URL === kept.wrote, before = ours ? kept.before : now, pass = ours ? kept.before.Password || typed : open(now) || typed;
-  var hidden = !!before.URL && !!before.Username && !pass;
-  if (want === 'read') return { server: { url: before.URL || '', user: before.Username || '', hidden: !!before.URL && !!before.Username && !(ours ? kept.before.Password : open(now)), kept: ours, ask: asked && now[CRU] === NAME ? asked : null },  ok: true, value: now.URL ? 'السيرفر المسجّل: ' + site(now.URL) + '، كل ' + now.PeriodicInformInterval + ' ثانية' : 'لا يوجد سيرفر مسجّل' };
+  // A password that the lab never wrote over is still in the device, so it needs no way back.
+  var over = ours && kept.sent !== false, hidden = !!before.URL && !!before.Username && !pass && (over || !!to.password);
+  if (want === 'read') return { server: { url: before.URL || '', user: before.Username || '', hidden: !!before.URL && !!before.Username && !(ours ? kept.before.Password || !over : open(now)), kept: ours, ask: asked && now[CRU] === NAME ? asked : null },  ok: true, value: now.URL ? 'السيرفر المسجّل: ' + site(now.URL) + '، كل ' + now.PeriodicInformInterval + ' ثانية' : 'لا يوجد سيرفر مسجّل' };
   if (want === 'off') {
     if (!ours) return onuNo('هذا الجهاز غير مربوط من هذا الهاتف، فلم يتغير شيء.' + (now.URL ? ' السيرفر المسجّل: ' + site(now.URL) : ''));
     next = {}; Object.keys(kept.before).forEach(function (k) { next[k] = kept.before[k]; });
-    if (before.URL && pass) next.Password = pass;
+    if (before.URL && pass && over) next.Password = pass;
   } else {
     if (!/^https?:\/\/[^\s\/]+\S*$/i.test(to.url || '')) return onuNo('لم تكتب رابط السيرفر بعد، وهذا ليس عطلاً. اكتبه مرة واحدة في «السيرفر». لم يتغير شيء.');
     var line = onu.main(onu.lines());
@@ -1299,6 +1300,7 @@ function onuServer(env) {
     // A second press must not take the lab's own setting for the one before it.
     if (!kept || (now.URL !== kept.wrote && now.URL !== to.url)) { kept = { before: {} }; ['EnableCWMP', 'PeriodicInformEnable', 'PeriodicInformInterval', 'URL', 'Username'].forEach(function (k) { if (now[k] !== undefined) kept.before[k] = now[k]; }); }
     if (kept.before.URL && !kept.before.Password && pass) kept.before.Password = pass;
+    kept.sent = !!to.password || (ours && over);
     kept.wrote = to.url;
     if (made) { kept.request = true; asked = { user: NAME, password: made }; Lab.keep(ASK, JSON.stringify(asked)); }
     Lab.keep(KEY, JSON.stringify(kept));
@@ -1316,8 +1318,8 @@ function onuServer(env) {
   }
   wrong = differs(now);
   if (wrong.length) return onuNo('لم يقبل الجهاز الإعداد كاملاً (' + code + '). الخانات المختلفة: ' + wrong.join('، ') + '. المسجّل الآن: ' + (site(now.URL) || 'لا يوجد سيرفر'));
-  if (want === 'off') { if (kept.request && now[CRU] !== NAME) Lab.keep(ASK, null); Lab.keep(KEY, null); return { ok: true, value: 'أُلغي الربط، وعاد الإعداد القديم' + (now.URL ? ': ' + site(now.URL) + (next.Password ? '، مع اليوزر والباسورد. لا يعرض الجهاز الباسورد، فالتأكد الأخير أن يظهر في السيرفر القديم.' : before.Username ? ' مع اليوزر. الباسورد القديم غير معروف، فلم يرجع.' : '.') : ': بلا سيرفر.') + ' قرأت ذلك من الجهاز.' }; }
-  return { ok: true, value: 'محفوظ، بانتظار السيرفر. الرابط ' + site(now.URL) + '، كل 5 دقائق. قرأت ذلك من الجهاز.' + (now[CRU] === NAME ? '\nاسم طلب الاتصال ' + NAME + '، وباسورده محفوظ مشفّراً في هذا الهاتف.' : now[CRU] ? '\nاسم طلب الاتصال كان مكتوباً من قبل، فلم ألمسه.' : '\nلم أملأ اسم طلب الاتصال. الاتصال كل 5 دقائق يعمل بدونه.') + (to.password ? '\nلا يعرض الجهاز الباسورد، فلم أتأكد منه.' : '') + '\nلا يُعد الربط ناجحاً حتى يظهر الجهاز في السيرفر.' };
+  if (want === 'off') { if (kept.request && now[CRU] !== NAME) Lab.keep(ASK, null); Lab.keep(KEY, null); return { ok: true, value: 'أُلغي الربط، وعاد الإعداد القديم' + (now.URL ? ': ' + site(now.URL) + (next.Password ? '، مع اليوزر والباسورد. لا يعرض الجهاز الباسورد، فالتأكد الأخير أن يظهر في السيرفر القديم.' : !over ? ' مع اليوزر. الباسورد لم يتغير في الجهاز أصلاً.' : before.Username ? ' مع اليوزر. الباسورد القديم غير معروف، فلم يرجع.' : '.') : ': بلا سيرفر.') + ' قرأت ذلك من الجهاز.' }; }
+  return { ok: true, value: 'محفوظ، بانتظار السيرفر. الرابط ' + site(now.URL) + '، كل 5 دقائق. قرأت ذلك من الجهاز.' + (now[CRU] === NAME ? '\nاسم طلب الاتصال ' + NAME + '، وباسورده محفوظ مشفّراً في هذا الهاتف.' : now[CRU] ? '\nاسم طلب الاتصال كان مكتوباً من قبل، فلم ألمسه.' : '\nلم أملأ اسم طلب الاتصال. الاتصال كل 5 دقائق يعمل بدونه.') + (to.password ? '\nلا يعرض الجهاز الباسورد، فلم أتأكد منه.' : '\nلم تكتب باسورداً، فبقي الموجود في الجهاز كما هو.') + '\nلا يُعد الربط ناجحاً حتى يظهر الجهاز في السيرفر.' };
 }
 
 // Opens the ONU's own page from the internet side with one rule (HTTP, every address), and removes that rule only.
