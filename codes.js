@@ -21,7 +21,7 @@
 // The reply can carry rows: [{ title, text, button, want, confirm }], firmware, and address (the device's own on the internet side).
 // undo: the want that takes a change back. keep('backup:' + step, ...) makes «إرجاع» appear for that step; what is kept is encrypted.
 // A change that was sent must be read back before it is called done: a code is never run a second time by itself.
-var CODES_VERSION = '100';
+var CODES_VERSION = '101';
 // Raised together with Codes.BUILD when the screens change, so an older app says that it needs a new build.
 var LAB_BUILD = 15;
 
@@ -969,6 +969,31 @@ function decoAcs() {
   };
 }
 
+// Seen on an RX2 Pro 16.03.30.27: its page tr069.js reads tr069Cfg and sends the whole of it back.
+function tendaAcs() {
+  var last = {};
+  return {
+    f: { on: 'tr069En', url: 'acsAddr', user: 'acsUser', pass: 'acsPwd', inform: 'noticeEn', every: 'noticeInterval' },
+    read: function () {
+      // The first question after another sign-in can be answered with the sign-in page.
+      for (var i = 0, o = null; i < 3; i++) {
+        if (i) Lab.sleep(1500);
+        try { o = Lab.tenda('tr069Cfg').tr069Cfg; break; } catch (e) { this.why = String(e.message).slice(0, 120); }
+      }
+      if (!o || typeof o !== 'object') return null;
+      last = o;
+      return o;
+    },
+    whole: true,
+    writes: [function (v) {
+      var o = {};
+      [last, v].forEach(function (x) { Object.keys(x).forEach(function (k) { o[k] = x[k]; }); });
+      return Lab.tendaSet('tr069Cfg', o) === true ? 'ok' : 'رفض الراوتر';
+    }],
+    code: function (t) { return t; }
+  };
+}
+
 // Makes the router report to the server in env.server, in one press; a server that is there already is replaced,
 // after its setting was kept on the phone. env.want 'off' takes it back. What counts is what the router says
 // afterwards. Linked and taken back on a Deco M4R and an Archer C6; only read on an Archer C80 so far.
@@ -977,12 +1002,14 @@ function serverLink(env) {
   if (!env.server) return no('تحتاج هذه الخطوة تطبيق مختبر أحدث. لم يتغير شيء.');
   var off = env.want === 'off', to = env.server;
   if (!off && !/^https?:\/\/[^\s\/]+\S*$/i.test(to.url || '')) return no('لم تكتب رابط السيرفر بعد، وهذا ليس عطلاً. إذا كان عندك سيرفر TR-069، فاكتب رابطه مرة واحدة في «السيرفر» أسفل الصفحة. لم يتغير شيء.');
-  if (/tenda/i.test(env.device)) {
+  var tenda = /tenda\s*rx2/i.test(env.device);
+  if (/tenda/i.test(env.device) && !tenda) {
     var look = tr069(env);
     return no('الكتابة غير معروفة بعد لهذا الراوتر، فلم يتغير شيء. أرسل تقريره لأضيفها.\n' + (look.value || look.text));
   }
   Lab.progress(off ? 'يلغي الربط بالسيرفر' : 'يربط الراوتر بالسيرفر');
-  var acs = /deco/i.test(env.device) ? decoAcs() : archerAcs(env), raw = acs && acs.read(), f = acs && acs.f;
+  if (tenda && !off && to.url.length > 128) return no('رابط السيرفر أطول من 128 حرفاً، ولا يقبله هذا الراوتر. لم يتغير شيء.');
+  var acs = tenda ? tendaAcs() : /deco/i.test(env.device) ? decoAcs() : archerAcs(env), raw = acs && acs.read(), f = acs && acs.f;
   function str(v) { return v === undefined || v === null ? '' : String(v); }
   // The router's own way of writing yes and no, taken from what it answered.
   function flag(old, yes) {
@@ -998,7 +1025,7 @@ function serverLink(env) {
     return no('لم أجد إعداد TR-069 كما أعرفه في هذا الراوتر، ولم يتغير شيء.' + (acs && acs.why ? ' رد الراوتر: ' + acs.why : ''));
   }
   var KEYS = ['on', 'url', 'user', 'pass', 'inform', 'every'].map(function (k) { return f[k]; });
-  function learn(o) { Object.keys(o).forEach(function (k) { if ((k === f.pass || /password/i.test(k)) && typeof o[k] === 'string' && o[k]) Lab.secret(o[k]); }); }
+  function learn(o) { Object.keys(o).forEach(function (k) { if ((k === f.pass || /password|pwd/i.test(k)) && typeof o[k] === 'string' && o[k]) Lab.secret(o[k]); }); }
   learn(raw);
   var next = {}, mine = acs.code(to.url), old = null;
   try { old = JSON.parse(Lab.kept('acs') || 'null'); } catch (e) { }
@@ -1042,10 +1069,17 @@ function serverLink(env) {
     // Some routers take no empty address; switched off, it reaches no one.
     if (bad.length && !(!isOn(next[f.on]) && !isOn(now[f.on]))) return no('لم يقبل الراوتر إرجاع الإعداد القديم (' + said.join('، ') + '). المسجّل الآن: ' + (now[f.url] ? site(now[f.url]) : 'لا يوجد سيرفر'));
     Lab.keep('acs', null);
-    return { ok: true, value: 'أُلغي الربط' + (bad.length ? '، وتوقف TR-069. بقي في الراوتر من الإعداد السابق: ' + bad.join('، ') : '، وعاد الإعداد القديم' + (now[f.url] ? ': ' + site(now[f.url]) : ': بلا سيرفر')) + '. قرأت ذلك من الراوتر.' +
+    return { ok: true, value: 'أُلغي الربط' + (bad.length ? '، وتوقف TR-069. بقي في الراوتر من الإعداد السابق: ' + bad.join('، ') : '، وعاد الإعداد القديم' + (now[f.url] ? ': ' + site(now[f.url]) : ': بلا سيرفر')) + (tenda && !bad.length && !isOn(now[f.on]) ? '، وTR-069 مطفأ كما كان' : '') + '. قرأت ذلك من الراوتر.' +
       (old.before[f.user] && (!old.before[f.pass] || /^\*+$/.test(str(old.before[f.pass]))) ? '\nلم يكن الراوتر يعرض باسورد السيرفر القديم، فلم يرجع.' : '') +
       (hidden(now).length ? '\nلا يعرض الراوتر هذه الخانات بعد إرجاعها، فلم أتأكد منها: ' + hidden(now).join('، ') : '') +
       (acs.whole && !old.all ? '\nتم الربط بكودات أقدم لم تحفظ باقي الخانات (STUN وMaxKeepPeriod)، فلم أرجعها.' : '') };
+  }
+  if (bad.length && tenda) {
+    // What its own page checks and sends, for the report.
+    try {
+      var page = readable(Lab.http('GET', 'http://' + env.host + '/js/tr069.js', { 'Referer': 'http://' + env.host + '/' }).body || ''), at = page.search(/beforeSubmit:\s*function/);
+      Lab.log('SERVER page ' + page.slice(Math.max(0, at - 1200), at + 1500));
+    } catch (e) { }
   }
   if (bad.length) return no('لم يقبل الراوتر الإعداد كاملاً (' + said.join('، ') + '). المسجّل الآن: ' + (now[f.url] ? site(now[f.url]) : 'لا يوجد سيرفر') + '. الخانات المختلفة: ' + bad.join('، '));
   return { ok: true, value: 'تم الربط ✓ السيرفر: ' + site(now[f.url]) + (noTime(now) ? '. ' : '، ويرسل كل 5 دقائق. ') + 'قرأت ذلك من الراوتر' + (already ? '، وكان كذلك قبل المحاولة.' : ' بعد الحفظ.') +
@@ -2762,6 +2796,105 @@ var CODES = [
       if (has) return yes('الرقابة الأبوية');
       if (!read) return no('لم أستطع قراءة صفحات الراوتر.');
       return found ? no('تذكر صفحاته الرقابة الأبوية، ولم أعرف بعد أين يحفظها. أرسل تقرير الراوتر كاملاً.') : none();
+    }
+  },
+  {
+    // The RX2 Pro keeps both networks in wifiBasicCfg and takes the whole of it back, the way the Shmosa Group app
+    // already sends it. Not tried on a device yet.
+    id: 'rx2-wifi', step: 'تغيير الاسم والرمز', kind: 'router', devices: /^tenda\s*rx2/i, change: true,
+    run: function (env) {
+      var KEPT = ' لم يتغير شيء.', want = env.want, own = '';
+      function no(text) { return { ok: false, text: text }; }
+      function one(name) { try { return JSON.parse(Lab.kept(name) || 'null'); } catch (e) { return null; } }
+      function kept(name) { return (own && one(own + name)) || one(name); }
+      function keep(name, value) { if (own) Lab.keep(own + name, value ? JSON.stringify(value) : null); Lab.keep(name, value ? JSON.stringify(value) : null); }
+      function sign(w) { return Lab.sha256([w.ssid, w.key, w.ssid5, w.key5].join('\n')); }
+      if (env.ssid === undefined) return no('هذا الزر يحتاج نسخة المختبر الجديدة، ففيها خانتا الاسم والرمز.' + KEPT);
+      if (!/^(change|verify|restore)$/.test(want || '')) return no('افتح «تغيير اسم الشبكة ورمزها» واكتب الاسم والرمز.' + KEPT);
+      if (env.key) Lab.secret(env.key);
+      // The first question after another sign-in can be answered with the sign-in page.
+      function ask(module, times) {
+        for (var i = 0, last; i < (times || 3); i++) {
+          if (i) Lab.sleep(1500);
+          try { return Lab.tenda(module)[module]; } catch (e) { last = e; }
+        }
+        throw last;
+      }
+      function two(o) { return o.wifiSSID_5g !== undefined; }
+      function read(times) {
+        var o = ask('wifiBasicCfg', times);
+        if (!o || ['wifiSSID', 'wifiPwd'].concat(two(o) ? ['wifiSSID_5g', 'wifiPwd_5g'] : []).some(function (k) { return typeof o[k] !== 'string'; }) || !o.wifiSSID) return null;
+        [o.wifiPwd, o.wifiPwd_5g].forEach(function (k) { if (k && k.length >= 8) Lab.secret(k); });
+        return o;
+      }
+      function pair(o) { return { ssid: o.wifiSSID, key: o.wifiPwd, ssid5: two(o) ? o.wifiSSID_5g : '', key5: two(o) ? o.wifiPwd_5g : '' }; }
+      function names(w) { return !w.ssid5 || w.ssid === w.ssid5 ? '«' + w.ssid + '»' : '«' + w.ssid + '» و«' + w.ssid5 + '» (5G)'; }
+      // While the two networks are joined the router may give the second the name of the first.
+      function signs(w) { return [sign(w), sign({ ssid: w.ssid, key: w.key, ssid5: w.ssid5 ? w.ssid : '', key5: w.key5 ? w.key : '' })]; }
+
+      Lab.progress('يقرأ إعداد الواي فاي');
+      var now = null, why = '';
+      try { now = read(); } catch (e) { why = ' (' + String(e.message).slice(0, 80) + ')'; }
+      if (!now) return no('لم أستطع قراءة إعداد الواي فاي من الراوتر' + why + '.' + KEPT);
+      Lab.log('RX2 WIFI ' + JSON.stringify(now, function (k, v) { return /ssid|pwd|pass|key/i.test(k) && typeof v === 'string' ? (v ? '*' : '') : v; }).slice(0, 1500));
+      try {
+        var sys = ask('systemCfg') || {};
+        Object.keys(sys).forEach(function (k) { var m = String(sys[k]).toUpperCase().replace(/[:-]/g, ''); if (!own && /mac/i.test(k) && /^[0-9A-F]{12}$/.test(m) && !/^0+$/.test(m)) own = 'mac:' + m + '|'; });
+      } catch (e) { }
+      var last = kept('wifi-new'), before = kept('wifi-old'), is = pair(now), both = two(now);
+      if (want === 'verify') {
+        if (last && last.signs) {
+          if (last.signs.indexOf(sign(is)) >= 0) return { ok: true, value: 'تأكد التغيير: قرأت من الراوتر الاسم ' + names(is) + '، والرمز مطابق للمطلوب' + (both ? ' في الشبكتين' : '') + '.' };
+          return no('لم يُحفظ التغيير كما أُرسل. في الراوتر الآن: ' + names(is) + '. المطلوب كان «' + last.ssid + '».');
+        }
+        return no('لا يوجد تغيير محفوظ لهذا الراوتر. اسم الشبكة الآن: ' + names(is));
+      }
+      var to;
+      if (want === 'restore') {
+        if (!before || !before.ssid || !!before.ssid5 !== both) return no('لا يوجد اسم ورمز قديمان محفوظان لهذا الراوتر. اكتب القديمين في الخانتين واضغط «تغيير».' + KEPT);
+        to = before;
+        Lab.secret(to.key);
+        if (to.key5) Lab.secret(to.key5);
+        var other = otherWayBack(env, before);
+        if (other) return no(other + KEPT);
+      } else {
+        to = { ssid: String(env.ssid), key: String(env.key || ''), ssid5: '', key5: '' };
+        // Two names stay two names: "Home" and "Home_5G" become "New" and "New_5G".
+        if (both) { to.ssid5 = is.ssid5 === is.ssid ? to.ssid : to.ssid + (is.ssid5.indexOf(is.ssid) === 0 ? is.ssid5.slice(is.ssid.length) : '_5G'); to.key5 = to.key; }
+      }
+      if ([to.ssid].concat(both ? [to.ssid5] : []).some(function (x) { return !x.trim() || x !== x.trim() || unescape(encodeURIComponent(x)).length > 32; })) return no('اسم الشبكة يجب أن يكون من 1 إلى 32 حرفاً (الحرف العربي يُحسب حرفين)، بلا فراغ في أوله أو آخره.' + (both && to.ssid5 !== to.ssid ? ' اسم شبكة 5G يكون «' + to.ssid5 + '».' : '') + KEPT);
+      if ([to.key].concat(both ? [to.key5] : []).some(function (x) { return !/^[\x21-\x7e]{8,63}$/.test(x); })) return no('الرمز يجب أن يكون من 8 إلى 63 حرفاً إنجليزياً أو رقماً، بلا فراغات.' + KEPT);
+      if (['wifiSecurityMode'].concat(both ? ['wifiSecurityMode_5g'] : []).some(function (k) { return /^none$/i.test(String(now[k])); })) return no('إحدى الشبكتين مفتوحة الآن بلا رمز. فعّل الحماية من صفحة الراوتر أولاً.' + KEPT);
+      if (sign(is) === sign(to)) return { ok: true, value: 'هذا هو الاسم والرمز الموجودان الآن.' + KEPT };
+
+      var give = JSON.parse(JSON.stringify(now));
+      give.wifiSSID = to.ssid; give.wifiPwd = to.key;
+      if (both) { give.wifiSSID_5g = to.ssid5; give.wifiPwd_5g = to.key5; }
+      give.isExtend = false;
+      delete give.timeZone;
+      // Written before the order, in case the phone is cut off: the way back, and what to look for afterwards.
+      keep('wifi-old', is);
+      keep('wifi-new', { ssid: to.ssid, signs: signs(to) });
+      Lab.progress('يرسل الاسم والرمز');
+      var said = null, lost = '';
+      // Sent once and never repeated.
+      try { said = Lab.tendaSet('wifiBasicCfg', give); } catch (e) { lost = String(e.message).slice(0, 80); }
+      Lab.log('RX2 WIFI answer ' + (lost || said));
+      var seen = null, out = 0;
+      for (var i = 0; i < 4 && out < 2; i++) {
+        Lab.sleep(2500);
+        try { seen = read(1); out = 0; } catch (e) { out++; }
+        if (seen && signs(to).indexOf(sign(pair(seen))) >= 0) return { ok: true, value: 'تغيّر الاسم إلى ' + names(pair(seen)) + ' مع الرمز المطلوب، وقرأت ذلك من الراوتر بعد الحفظ.' };
+      }
+      if (said === false && seen && sign(pair(seen)) === sign(is)) {
+        keep('wifi-new', last);
+        keep('wifi-old', before);
+        return no('لم يقبل الراوتر التغيير، وبقي الاسم والرمز كما كانا. أرسل تقرير هذه المحاولة.');
+      }
+      var then = ' اتصل الآن بشبكة ' + names(to) + ' بالرمز ' + (want === 'restore' ? 'القديم' : 'الجديد') + '، ثم اضغط «تأكيد التغيير».';
+      if (out < 2 && seen) return no('أُرسل الأمر، لكن الاسم والرمز لم يتغيرا بعد عند القراءة. انتظر دقيقة ثم اضغط «تأكيد التغيير».');
+      if (said !== true) return no('أُرسل، بانتظار التأكيد: انقطع الواي فاي قبل وصول الرد، وهذا طبيعي.' + then + ' إذا لم تظهر الشبكة، فابحث عن الاسم السابق.');
+      return { ok: true, value: 'قبل الراوتر التغيير، وانقطع الواي فاي كما هو متوقع.' + then };
     }
   },
   {
