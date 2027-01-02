@@ -21,7 +21,7 @@
 // The reply can carry rows: [{ title, text, button, want, confirm }], firmware, and address (the device's own on the internet side).
 // undo: the want that takes a change back. keep('backup:' + step, ...) makes «إرجاع» appear for that step; what is kept is encrypted.
 // A change that was sent must be read back before it is called done: a code is never run a second time by itself.
-var CODES_VERSION = '97';
+var CODES_VERSION = '98';
 // Raised together with Codes.BUILD when the screens change, so an older app says that it needs a new build.
 var LAB_BUILD = 15;
 
@@ -1260,11 +1260,6 @@ function onuServer(env) {
     var weak = pw && (pw.length < 6 || kinds < 2 || pw === to.user || pw === String(to.user || '').split('').reverse().join(''));
     var rule = 'باسورد السيرفر لا يحقق شرط صفحة الجهاز: 6 أحرف أو أكثر، من نوعين على الأقل، ولا يشبه اليوزر. قد يرفضه الجهاز.';
     var other = now.URL && now.URL !== to.url && !(kept && kept.wrote === now.URL);
-    if (weak && !other && want !== 'replace') {
-      var no = onuNo(rule + ' لم يتغير شيء.');
-      no.offer = { title: 'باسورد السيرفر ضعيف', text: rule + '\nالأفضل تغييره في السيرفر أولاً.', button: 'إرسال كما هو', want: 'replace' };
-      return no;
-    }
     if (other && want !== 'replace') {
       var ask = onuNo('يوجد سيرفر آخر مسجّل في الجهاز: ' + site(now.URL) + '. لم يتغير شيء.');
       ask.offer = { title: 'تبديل السيرفر', text: 'المسجّل الآن: ' + site(now.URL) + '\nقد يكون للشركة، وفي الجهاز سيرفر واحد فقط، فتتوقف إدارتها للأونيو بعد التبديل.\nالجديد: ' + site(to.url) + '\n' + (hidden ? 'تنبيه: باسورد القديم مخفي ولم تكتبه. بعد التبديل يرجع الرابط واليوزر فقط، وقد لا يتصل الجهاز بالسيرفر القديم.' : 'يُحفظ القديم كاملاً، ويعود بضغطة واحدة.') + (weak ? '\n' + rule : ''), button: 'تبديل', want: 'replace' };
@@ -1319,7 +1314,7 @@ function onuServer(env) {
   wrong = differs(now);
   if (wrong.length) return onuNo('لم يقبل الجهاز الإعداد كاملاً (' + code + '). الخانات المختلفة: ' + wrong.join('، ') + '. المسجّل الآن: ' + (site(now.URL) || 'لا يوجد سيرفر'));
   if (want === 'off') { if (kept.request && now[CRU] !== NAME) Lab.keep(ASK, null); Lab.keep(KEY, null); return { ok: true, value: 'أُلغي الربط، وعاد الإعداد القديم' + (now.URL ? ': ' + site(now.URL) + (next.Password ? '، مع اليوزر والباسورد. لا يعرض الجهاز الباسورد، فالتأكد الأخير أن يظهر في السيرفر القديم.' : !over ? ' مع اليوزر. الباسورد لم يتغير في الجهاز أصلاً.' : before.Username ? ' مع اليوزر. الباسورد القديم غير معروف، فلم يرجع.' : '.') : ': بلا سيرفر.') + ' قرأت ذلك من الجهاز.' }; }
-  return { ok: true, value: 'محفوظ، بانتظار السيرفر. الرابط ' + site(now.URL) + '، كل 5 دقائق. قرأت ذلك من الجهاز.' + (now[CRU] === NAME ? '\nاسم طلب الاتصال ' + NAME + '، وباسورده محفوظ مشفّراً في هذا الهاتف.' : now[CRU] ? '\nاسم طلب الاتصال كان مكتوباً من قبل، فلم ألمسه.' : '\nلم أملأ اسم طلب الاتصال. الاتصال كل 5 دقائق يعمل بدونه.') + (to.password ? '\nلا يعرض الجهاز الباسورد، فلم أتأكد منه.' : '\nلم تكتب باسورداً، فبقي الموجود في الجهاز كما هو.') + '\nلا يُعد الربط ناجحاً حتى يظهر الجهاز في السيرفر.' };
+  return { ok: true, value: 'محفوظ، بانتظار السيرفر. الرابط ' + site(now.URL) + '، كل 5 دقائق. قرأت ذلك من الجهاز.' + (now[CRU] === NAME ? '\nاسم طلب الاتصال ' + NAME + '، وباسورده محفوظ مشفّراً في هذا الهاتف.' : now[CRU] ? '\nاسم طلب الاتصال كان مكتوباً من قبل، فلم ألمسه.' : '\nلم أملأ اسم طلب الاتصال. الاتصال كل 5 دقائق يعمل بدونه.') + (to.password ? '\nلا يعرض الجهاز الباسورد، فلم أتأكد منه.' : '\nلم تكتب باسورداً، فبقي الموجود في الجهاز كما هو.') + (weak ? '\n' + rule : '') + '\nلا يُعد الربط ناجحاً حتى يظهر الجهاز في السيرفر.' };
 }
 
 // Opens the ONU's own page from the internet side with one rule (HTTP, every address), and removes that rule only.
@@ -1357,36 +1352,51 @@ function onuRemote(env, want) {
   // How the page names a line in a rule is taken from the function with which it finds the line again.
   var body = (/function\s+GetSelectedWan\s*\([^)]*\)\s*\{([\s\S]{0,900}?)\n?\}\s*(?:function|var|<)/.exec(text + onu.page('/html/bbsp/common/wan_list.asp') + '<') || [])[1] || '', d = line.domain.split('.');
   var name = /domainTowanname/.test(body) ? 'wan' + d[2] + '.' + d[4] + '.ppp' + d[6] : /\.domain\b/.test(body) ? line.domain : '';
-  var now = rules(text), mine = Lab.kept(KEY), web = now.filter(function (r) { return r.on === '1' && /HTTP/i.test(r.protocol || '') && (!name || r.wan === name); });
+  var now = rules(text), stored = Lab.kept(KEY), mineList = [];
+  try { mineList = JSON.parse(stored || '[]'); } catch (e) { }
+  if (!Array.isArray(mineList)) mineList = stored ? [stored] : [];
+  var PROTOS = ['TELNET', 'SSH', 'HTTP', 'FTP', 'ICMP'];
+  function onLine(r) { return r.on === '1' && /HTTP|TELNET|SSH|FTP|ICMP/i.test(r.protocol || '') && (!name || r.wan === name); }
+  function openProtos(list) { var m = {}; list.forEach(function (r) { if (onLine(r)) m[(r.protocol || '').toUpperCase()] = 1; }); return PROTOS.filter(function (p) { return m[p]; }); }
   Lab.log('ONU acl ' + cls + '(' + names.join(',') + ') rules ' + now.length + ' wan ' + name);
   var kind = /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|^10\.|^192\.168\.|^172\.(1[6-9]|2\d|3[01])\./.test(line.ip) ? ' عنوان هذا الخط خاص من الشركة، فلا تُفتح الصفحة من أي مكان، بل من شبكة الشركة فقط إن سمحت.' : '';
-  function state(list) { return list.length ? 'مفتوحة (HTTP)' + (list.some(function (r) { return !r.from; }) ? ' لكل العناوين' : ' لعناوين محددة') : 'مغلقة'; }
-  if (want === 'read') return { ok: true, value: 'الإدارة عن بعد ' + state(web) + '.' + kind };
-  // Read again: the page's token is for its last reading.
-  var token = onu.token(onu.page(PATH, true));
-  if (!token) return onuNo('لم أجد رمز الحفظ في صفحة الجهاز، فلم أرسل شيئاً.');
-  var fields = {};
+  function state(list) { var ps = openProtos(list), anyAll = list.some(function (r) { return onLine(r) && !r.from; }); return ps.length ? 'مفتوحة (' + ps.join('، ') + ')' + (anyAll ? ' لكل العناوين' : ' لعناوين محددة') : 'مغلقة'; }
+  if (want === 'read') return { ok: true, value: 'الإدارة عن بعد ' + state(now) + '.' + kind };
   if (want === 'close') {
-    var target = now.filter(function (r) { return r.domain === mine; })[0];
-    if (!target) { if (mine) Lab.keep(KEY, null); return web.length ? onuNo('توجد قاعدة مفتوحة لم يضفها المختبر من هذا الهاتف، فلم أحذفها.') : { ok: true, value: 'الإدارة عن بعد مغلقة، وكانت كذلك قبل المحاولة.' }; }
-    fields[target.domain] = '';
-    onu.send('/html/bbsp/wanacl/del.cgi?x=' + BASE + '&RequestFile=html/bbsp/wanacl/wanacl.asp', fields, token);
-    Lab.sleep(2000);
+    var targets = now.filter(function (r) { return mineList.indexOf(r.domain) >= 0; });
+    if (!targets.length) {
+      if (mineList.length) Lab.keep(KEY, null);
+      var others = openProtos(now);
+      return others.length ? onuNo('توجد قواعد إدارة عن بعد لم يضفها المختبر من هذا الهاتف (' + others.join('، ') + ')، فلم أحذفها. أغلقها من صفحة الجهاز.') : { ok: true, value: 'الإدارة عن بعد مغلقة، وكانت كذلك قبل المحاولة.' };
+    }
+    targets.forEach(function (t) { var tk = onu.token(onu.page(PATH, true)), f = {}; f[t.domain] = ''; if (tk) onu.send('/html/bbsp/wanacl/del.cgi?x=' + BASE + '&RequestFile=html/bbsp/wanacl/wanacl.asp', f, tk); Lab.sleep(1200); });
     now = rules(all(true));
-    if (now.some(function (r) { return r.domain === target.domain && r.on === '1'; })) return onuNo('لم يقبل الجهاز الإغلاق. الإدارة عن بعد ما زالت مفتوحة، فأغلقها من صفحته.');
+    if (now.some(function (r) { return mineList.indexOf(r.domain) >= 0 && r.on === '1'; })) return onuNo('لم يقبل الجهاز إغلاق بعض القواعد. الإدارة عن بعد ما زالت مفتوحة، فأغلقها من صفحته.');
     Lab.keep(KEY, null);
-    return { ok: true, value: 'الإدارة عن بعد مغلقة، وقرأت ذلك من الجهاز بعد الحفظ.' };
+    var rest = openProtos(now);
+    return { ok: true, value: 'الإدارة عن بعد مغلقة، وقرأت ذلك من الجهاز بعد الحفظ.' + (rest.length ? '\nبقيت قواعد للشركة لم ألمسها: ' + rest.join('، ') + '.' : '') };
   }
-  if (web.some(function (r) { return !r.from; })) return { ok: true, value: 'الإدارة عن بعد مفتوحة لكل العناوين، وكانت كذلك قبل المحاولة.' + kind };
   if (!name) { Lab.log('ONU GetSelectedWan ' + body.slice(0, 800)); return onuNo('لم أعرف كيف يسمّي هذا الجهاز خط الإنترنت في القاعدة، فلم أرسل شيئاً. أرسل تقريره.'); }
-  var before = now.map(function (r) { return r.domain; });
-  onu.send('/html/bbsp/wanacl/add.cgi?x=' + BASE + '&RequestFile=html/bbsp/wanacl/wanacl.asp', { 'x.WanName': name, 'x.Enable': '1', 'x.Protocol': 'HTTP', 'x.SrcIPPrefix': '' }, token);
-  Lab.sleep(2000);
-  var added = rules(all(true)).filter(function (r) { return before.indexOf(r.domain) < 0; })[0];
-  if (!added) return onuNo('لم يقبل الجهاز القاعدة. الإدارة عن بعد كما كانت.');
-  Lab.keep(KEY, added.domain);
-  if (added.on !== '1' || !/HTTP/i.test(added.protocol || '') || added.wan !== name) return onuNo('أضاف الجهاز قاعدة مختلفة عن المطلوب. اضغط «إغلاق» لحذفها.');
-  return { ok: true, value: 'الإدارة عن بعد مفتوحة (HTTP) لكل العناوين، وقرأت ذلك من الجهاز بعد الحفظ.' + kind + '\nدخول هذا الجهاز الثابت معروف، فأغلقها بعد الانتهاء.' };
+  var have = {}; now.forEach(function (r) { if (onLine(r)) have[(r.protocol || '').toUpperCase()] = true; });
+  var toAdd = PROTOS.filter(function (p) { return !have[p]; });
+  if (!toAdd.length) {
+    Lab.keep(KEY, JSON.stringify(mineList.filter(function (d) { return now.some(function (r) { return r.domain === d; }); })));
+    return { ok: true, value: 'الإدارة عن بعد مفتوحة لكل البروتوكولات (' + openProtos(now).join('، ') + ')، وكانت كذلك قبل المحاولة.' + kind };
+  }
+  var seen = now.map(function (r) { return r.domain; }), added = [], failed = [];
+  toAdd.forEach(function (p) {
+    var tk = onu.token(onu.page(PATH, true));
+    if (!tk) { failed.push(p); return; }
+    onu.send('/html/bbsp/wanacl/add.cgi?x=' + BASE + '&RequestFile=html/bbsp/wanacl/wanacl.asp', { 'x.WanName': name, 'x.Enable': '1', 'x.Protocol': p, 'x.SrcIPPrefix': '' }, tk);
+    Lab.sleep(1500);
+    var one = rules(all(true)).filter(function (r) { return seen.indexOf(r.domain) < 0 && r.on === '1' && (r.protocol || '').toUpperCase() === p; })[0];
+    if (one) { added.push(one.domain); seen.push(one.domain); } else failed.push(p);
+  });
+  var keep = mineList.filter(function (d) { return rules(all(false)).some(function (r) { return r.domain === d; }); }).concat(added);
+  Lab.keep(KEY, JSON.stringify(keep));
+  if (!added.length) return onuNo('لم يقبل الجهاز إضافة القواعد. الإدارة عن بعد كما كانت.');
+  var openedNow = openProtos(rules(all(true)));
+  return { ok: failed.length === 0, value: 'الإدارة عن بعد مفتوحة لكل العناوين: ' + openedNow.join('، ') + '.' + (failed.length ? '\nلم يقبل الجهاز: ' + failed.join('، ') + '. اضغط «قراءة الحالة» ثم أعد المحاولة.' : '') + kind + '\nدخول هذا الجهاز الثابت معروف، فأغلقها بعد الانتهاء.' };
 }
 
 // The address of the line, and the firmware, which comes with every result from then on.
