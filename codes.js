@@ -21,7 +21,7 @@
 // The reply can carry rows: [{ title, text, button, want, confirm }], firmware, and address (the device's own on the internet side).
 // undo: the want that takes a change back. keep('backup:' + step, ...) makes «إرجاع» appear for that step; what is kept is encrypted.
 // A change that was sent must be read back before it is called done: a code is never run a second time by itself.
-var CODES_VERSION = '98';
+var CODES_VERSION = '99';
 // Raised together with Codes.BUILD when the screens change, so an older app says that it needs a new build.
 var LAB_BUILD = 15;
 
@@ -836,11 +836,21 @@ function tr069(env) {
     if (!seen) notes.push('قرأت ' + opened + ' ملفاً من صفحاته.');
   } else if (/tenda/i.test(env.device)) {
     Lab.progress('يقرأ ملفات تيندا');
+    // Newer ones give their pages only after the sign-in, whose first question can be answered with the sign-in page.
+    var inside = false;
+    for (var t = 0; t < 3 && !inside; t++) {
+      if (t) Lab.sleep(1500);
+      try { Lab.tenda('systemCfg'); inside = true; } catch (e) { Lab.log('TR069 TENDA sign-in ' + (t + 1) + ': ' + String(e.message).slice(0, 80)); }
+    }
     var product = {};
+    var flag = /CONFIG_CWMPD["']?\]?\s*[=:]\s*["']([yn])["']/.exec(get('/js/macro_config.js')) || [];
+    if (flag[1]) notes.push('CONFIG_CWMPD ' + flag[1]);
     try { product = JSON.parse(get('/goform/getProductCfg?rand=' + Math.random())).productCfg || {}; } catch (e) { }
     if (product.supportTR069 !== undefined) { notes.push('supportTR069 ' + product.supportTR069); if (/^(1|true|y)$/i.test(String(product.supportTR069))) seen = true; }
     var files = {}, modules = {};
-    ['/', '/index.html', '/pc/index.html', '/phone/index.html'].forEach(function (page) {
+    ['/index.html', '/', '/pc/index.html', '/phone/index.html'].forEach(function (page, n) {
+      // The first page names them all when it was given; the other places are for older ones.
+      if (n && Object.keys(files).length > 5) return;
       var html = get(page), folder = page.replace(/[^\/]*$/, '');
       (html.match(/(?:src|href)=["']?[^"'> ]+\.js/g) || []).forEach(function (x) {
         var p = x.replace(/^\w+=["']?/, '');
@@ -850,12 +860,14 @@ function tr069(env) {
     });
     var names = Object.keys(files);
     // Files named after it come first; of the rest only those that are not libraries.
-    names = names.filter(function (x) { return word.test(x); }).concat(names.filter(function (x) { return !word.test(x) && !/vendor|b28n|jquery|echarts/i.test(x); })).slice(0, 40);
+    names = names.filter(function (x) { return word.test(x); }).concat(names.filter(function (x) { return !word.test(x) && !/vendor|b28n|jquery|echarts|crypto|macro_config/i.test(x); })).slice(0, 40);
     names.forEach(function (path) {
       var code = get(path);
       if (!word.test(code)) return;
       if (around(path, code, word.test(path) ? 10 : 4)) notes.push('ملف ' + path);
       (code.match(/\b\w*(?:tr069|cwmp)\w*(?:Cfg|Info|Status)\b/ig) || []).forEach(function (x) { modules[x] = 1; });
+      // How its page asks for the setting and how it sends it.
+      (code.match(/(?:modules:\s*["'][\w,]+|\$postModule\(\{\w+)/g) || []).forEach(function (x) { var w = x.replace(/^.*["'{]/, ''); if (word.test(path) || word.test(w)) w.split(',').forEach(function (y) { modules[y] = 1; }); });
     });
     Lab.log('TR069 TENDA files ' + names.join(' ') + ' | modules ' + Object.keys(modules).join(' '));
     Object.keys(modules).filter(function (x) { return !/^(CONFIG|set|get)/.test(x); }).slice(0, 5).forEach(function (m) {
@@ -883,6 +895,7 @@ function tr069(env) {
   Lab.log('TR069 state ' + lines.join(' | ') + ' || ' + notes.join(' | '));
   if (!seen && dropped) return { ok: false, text: 'انقطع الاتصال بالراوتر أثناء الفحص، فلا أعرف هل TR-069 موجود فيه. لم يتغير شيء. تأكد أن الهاتف على واي فاي الراوتر وجرّب مرة أخرى.\n' + notes.join('\n') };
   if (!seen && !opened && unread.length) return { ok: false, text: 'لم أستطع قراءة صفحات الراوتر، فلا أعرف هل TR-069 موجود فيه. لم يتغير شيء. (' + unread.filter(function (x, i, l) { return l.indexOf(x) === i; }).join('، ').slice(0, 160) + ')' + (notes.length ? '\n' + notes.join('\n') : '') };
+  if (!seen && flag && flag[1] === 'y') return { ok: true, value: 'الراوتر يذكر أنه يدعم TR-069، لكن لم أجد مكان إعداده في صفحاته. لم يتغير شيء. أرسل تقريره.\n' + notes.join('\n') };
   if (!seen) return { ok: true, value: 'لم أجد TR-069 مفتوحاً في هذا الراوتر. لم يتغير شيء.' + (notes.length ? '\n' + notes.join('\n') : '') };
   var server = Object.keys(state).filter(function (k) { return /url|server|acs/i.test(k) && /^[a-z]+:\/\//i.test(state[k]); })[0];
   return {
@@ -1352,51 +1365,54 @@ function onuRemote(env, want) {
   // How the page names a line in a rule is taken from the function with which it finds the line again.
   var body = (/function\s+GetSelectedWan\s*\([^)]*\)\s*\{([\s\S]{0,900}?)\n?\}\s*(?:function|var|<)/.exec(text + onu.page('/html/bbsp/common/wan_list.asp') + '<') || [])[1] || '', d = line.domain.split('.');
   var name = /domainTowanname/.test(body) ? 'wan' + d[2] + '.' + d[4] + '.ppp' + d[6] : /\.domain\b/.test(body) ? line.domain : '';
-  var now = rules(text), stored = Lab.kept(KEY), mineList = [];
-  try { mineList = JSON.parse(stored || '[]'); } catch (e) { }
-  if (!Array.isArray(mineList)) mineList = stored ? [stored] : [];
-  var PROTOS = ['TELNET', 'SSH', 'HTTP', 'FTP', 'ICMP'];
-  function onLine(r) { return r.on === '1' && /HTTP|TELNET|SSH|FTP|ICMP/i.test(r.protocol || '') && (!name || r.wan === name); }
-  function openProtos(list) { var m = {}; list.forEach(function (r) { if (onLine(r)) m[(r.protocol || '').toUpperCase()] = 1; }); return PROTOS.filter(function (p) { return m[p]; }); }
+  function onLine(r) { return r.on === '1' && (!name || r.wan === name); }
+  function web(list) { return list.filter(function (r) { return onLine(r) && /HTTP/i.test(r.protocol || ''); }); }
+  function told(list) { return list.map(function (r) { return (r.protocol || '').toUpperCase(); }).filter(function (x, i, a) { return x && a.indexOf(x) === i; }).join('، '); }
+  // What the lab opened: the places of its rules, and what was there before a rule that was sent but not read back yet.
+  // Codes up to 97 kept one place as it is, and 98 a list.
+  var now = rules(text), kept = Lab.kept(KEY) || '', mine = { list: [] };
+  if (kept.charAt(0) === '{') mine = JSON.parse(kept); else if (kept.charAt(0) === '[') mine.list = JSON.parse(kept); else if (kept) mine.list = [kept];
+  function ours(r) { return mine.list.indexOf(r.domain) >= 0 || (!!mine.before && mine.before.indexOf(r.domain) < 0 && /HTTP/i.test(r.protocol || '') && onLine(r)); }
   Lab.log('ONU acl ' + cls + '(' + names.join(',') + ') rules ' + now.length + ' wan ' + name);
   var kind = /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|^10\.|^192\.168\.|^172\.(1[6-9]|2\d|3[01])\./.test(line.ip) ? ' عنوان هذا الخط خاص من الشركة، فلا تُفتح الصفحة من أي مكان، بل من شبكة الشركة فقط إن سمحت.' : '';
-  function state(list) { var ps = openProtos(list), anyAll = list.some(function (r) { return onLine(r) && !r.from; }); return ps.length ? 'مفتوحة (' + ps.join('، ') + ')' + (anyAll ? ' لكل العناوين' : ' لعناوين محددة') : 'مغلقة'; }
+  function state(list) { var open = list.filter(onLine); return open.length ? 'مفتوحة (' + told(open) + ')' + (open.some(function (r) { return !r.from; }) ? ' لكل العناوين' : ' لعناوين محددة') : 'مغلقة'; }
   if (want === 'read') return { ok: true, value: 'الإدارة عن بعد ' + state(now) + '.' + kind };
-  if (want === 'close') {
-    var targets = now.filter(function (r) { return mineList.indexOf(r.domain) >= 0; });
-    if (!targets.length) {
-      if (mineList.length) Lab.keep(KEY, null);
-      var others = openProtos(now);
-      return others.length ? onuNo('توجد قواعد إدارة عن بعد لم يضفها المختبر من هذا الهاتف (' + others.join('، ') + ')، فلم أحذفها. أغلقها من صفحة الجهاز.') : { ok: true, value: 'الإدارة عن بعد مغلقة، وكانت كذلك قبل المحاولة.' };
-    }
-    targets.forEach(function (t) { var tk = onu.token(onu.page(PATH, true)), f = {}; f[t.domain] = ''; if (tk) onu.send('/html/bbsp/wanacl/del.cgi?x=' + BASE + '&RequestFile=html/bbsp/wanacl/wanacl.asp', f, tk); Lab.sleep(1200); });
-    now = rules(all(true));
-    if (now.some(function (r) { return mineList.indexOf(r.domain) >= 0 && r.on === '1'; })) return onuNo('لم يقبل الجهاز إغلاق بعض القواعد. الإدارة عن بعد ما زالت مفتوحة، فأغلقها من صفحته.');
+  if (want === 'close' || want === 'clear') {
+    // "clear" comes only after the rules that are not known to be the lab's were shown, and the user said yes.
+    var targets = now.filter(want === 'clear' ? onLine : ours);
+    targets.forEach(function (t) {
+      var tk = onu.token(onu.page(PATH, true)), one = {};
+      one[t.domain] = '';
+      if (tk) { onu.send('/html/bbsp/wanacl/del.cgi?x=' + BASE + '&RequestFile=html/bbsp/wanacl/wanacl.asp', one, tk); Lab.sleep(1500); }
+    });
+    if (targets.length) now = rules(all(true));
+    if (now.some(function (r) { return r.on === '1' && targets.some(function (t) { return t.domain === r.domain; }); })) return onuNo('لم يقبل الجهاز الإغلاق كاملاً. ما زالت ' + state(now) + '، فأعد المحاولة أو أغلقها من صفحته.');
     Lab.keep(KEY, null);
-    var rest = openProtos(now);
-    return { ok: true, value: 'الإدارة عن بعد مغلقة، وقرأت ذلك من الجهاز بعد الحفظ.' + (rest.length ? '\nبقيت قواعد للشركة لم ألمسها: ' + rest.join('، ') + '.' : '') };
+    var left = now.filter(onLine);
+    if (left.length) {
+      var ask = onuNo((targets.length ? 'أُغلق ما فتحه المختبر. ' : '') + 'الإدارة عن بعد ما زالت مفتوحة (' + told(left) + ')، ولا أعرف من أضاف هذه القواعد، فلم أحذفها.');
+      ask.offer = { title: 'حذف القواعد الباقية', text: 'القواعد المفتوحة على خط المشترك: ' + told(left) + '\nقد تكون من محاولة سابقة للمختبر، أو من الشركة. إذا كانت للشركة يتوقف دخولها إلى صفحة هذا الجهاز.', button: 'حذف الكل', want: 'clear' };
+      return ask;
+    }
+    return { ok: true, value: 'الإدارة عن بعد مغلقة، ' + (targets.length ? 'وقرأت ذلك من الجهاز بعد الحفظ.' : 'وكانت كذلك قبل المحاولة.') };
   }
+  if (web(now).some(function (r) { return !r.from; })) return { ok: true, value: 'الإدارة عن بعد مفتوحة لكل العناوين، وكانت كذلك قبل المحاولة.' + kind };
   if (!name) { Lab.log('ONU GetSelectedWan ' + body.slice(0, 800)); return onuNo('لم أعرف كيف يسمّي هذا الجهاز خط الإنترنت في القاعدة، فلم أرسل شيئاً. أرسل تقريره.'); }
-  var have = {}; now.forEach(function (r) { if (onLine(r)) have[(r.protocol || '').toUpperCase()] = true; });
-  var toAdd = PROTOS.filter(function (p) { return !have[p]; });
-  if (!toAdd.length) {
-    Lab.keep(KEY, JSON.stringify(mineList.filter(function (d) { return now.some(function (r) { return r.domain === d; }); })));
-    return { ok: true, value: 'الإدارة عن بعد مفتوحة لكل البروتوكولات (' + openProtos(now).join('، ') + ')، وكانت كذلك قبل المحاولة.' + kind };
-  }
-  var seen = now.map(function (r) { return r.domain; }), added = [], failed = [];
-  toAdd.forEach(function (p) {
-    var tk = onu.token(onu.page(PATH, true));
-    if (!tk) { failed.push(p); return; }
-    onu.send('/html/bbsp/wanacl/add.cgi?x=' + BASE + '&RequestFile=html/bbsp/wanacl/wanacl.asp', { 'x.WanName': name, 'x.Enable': '1', 'x.Protocol': p, 'x.SrcIPPrefix': '' }, tk);
-    Lab.sleep(1500);
-    var one = rules(all(true)).filter(function (r) { return seen.indexOf(r.domain) < 0 && r.on === '1' && (r.protocol || '').toUpperCase() === p; })[0];
-    if (one) { added.push(one.domain); seen.push(one.domain); } else failed.push(p);
-  });
-  var keep = mineList.filter(function (d) { return rules(all(false)).some(function (r) { return r.domain === d; }); }).concat(added);
-  Lab.keep(KEY, JSON.stringify(keep));
-  if (!added.length) return onuNo('لم يقبل الجهاز إضافة القواعد. الإدارة عن بعد كما كانت.');
-  var openedNow = openProtos(rules(all(true)));
-  return { ok: failed.length === 0, value: 'الإدارة عن بعد مفتوحة لكل العناوين: ' + openedNow.join('، ') + '.' + (failed.length ? '\nلم يقبل الجهاز: ' + failed.join('، ') + '. اضغط «قراءة الحالة» ثم أعد المحاولة.' : '') + kind + '\nدخول هذا الجهاز الثابت معروف، فأغلقها بعد الانتهاء.' };
+  // Read again: the page's token is for its last reading.
+  var token = onu.token(onu.page(PATH, true));
+  if (!token) return onuNo('لم أجد رمز الحفظ في صفحة الجهاز، فلم أرسل شيئاً.');
+  var before = now.map(function (r) { return r.domain; });
+  // Written down before it is sent, so that «إغلاق» knows the rule also when the line is cut in between.
+  mine.list = mine.list.filter(function (d) { return before.indexOf(d) >= 0; });
+  mine.before = before;
+  Lab.keep(KEY, JSON.stringify(mine));
+  onu.send('/html/bbsp/wanacl/add.cgi?x=' + BASE + '&RequestFile=html/bbsp/wanacl/wanacl.asp', { 'x.WanName': name, 'x.Enable': '1', 'x.Protocol': 'HTTP', 'x.SrcIPPrefix': '' }, token);
+  Lab.sleep(2000);
+  var added = rules(all(true)).filter(function (r) { return before.indexOf(r.domain) < 0; })[0];
+  if (!added) { Lab.keep(KEY, mine.list.length ? JSON.stringify({ list: mine.list }) : null); return onuNo('لم يقبل الجهاز القاعدة. الإدارة عن بعد كما كانت.'); }
+  Lab.keep(KEY, JSON.stringify({ list: mine.list.concat([added.domain]) }));
+  if (added.on !== '1' || !/HTTP/i.test(added.protocol || '') || added.wan !== name) return onuNo('أضاف الجهاز قاعدة مختلفة عن المطلوب. اضغط «إغلاق» لحذفها.');
+  return { ok: true, value: 'الإدارة عن بعد مفتوحة (HTTP) لكل العناوين، وقرأت ذلك من الجهاز بعد الحفظ.' + kind + '\nدخول هذا الجهاز الثابت معروف، فأغلقها بعد الانتهاء.' };
 }
 
 // The address of the line, and the firmware, which comes with every result from then on.
@@ -2775,7 +2791,9 @@ var CODES = [
       var page = get('/js/parent-controls.js').replace(/\s+/g, ' '), at = page.indexOf('$postModule({' + MODULE + ':');
       Lab.log('RX2 TIME save: ' + readable(page.slice(Math.max(0, at - 1100), at + 160)));
       if (at < 0 || !/accessTime:"\d\d:\d\d-\d\d:\d\d"/.test(page) || !/accessDate:"1{7}"/.test(page) || !/\{operateType:\w+,list:\[\w+\]\}/.test(page.slice(Math.max(0, at - 1100), at))) return no('طريقة الحفظ في صفحة الراوتر مختلفة عن المعروفة، فلم أرسل شيئاً. أرسل تقرير هذه المحاولة.' + KEPT);
-      var config = get('/js/libs/macro_config.js') || get('/js/macro_config.js');
+      var config = get('/js/macro_config.js');
+      // The older place does not answer on an RX2 Pro 16.03.30.27 and ends in a timeout, so it comes last.
+      if (!/CONFIG_/.test(config)) { try { config = get('/js/libs/macro_config.js'); } catch (e) { config = ''; } }
       if (!/CONFIG_/.test(config)) return no('لم أستطع قراءة نوع نسخة الراوتر، فلم أرسل شيئاً. أرسل تقرير هذه المحاولة.' + KEPT);
       var single = /CONFIG_WEB_PROD_BUSINESS["']?\]?\s*[=:]\s*["']y["']/.test(config);
       var rest = rules.filter(function (r) { return r !== old; }), rule = null;
