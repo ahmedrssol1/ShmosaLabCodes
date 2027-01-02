@@ -21,7 +21,7 @@
 // The reply can carry rows: [{ title, text, button, want, confirm }], firmware, and address (the device's own on the internet side).
 // undo: the want that takes a change back. keep('backup:' + step, ...) makes «إرجاع» appear for that step; what is kept is encrypted.
 // A change that was sent must be read back before it is called done: a code is never run a second time by itself.
-var CODES_VERSION = '99';
+var CODES_VERSION = '100';
 // Raised together with Codes.BUILD when the screens change, so an older app says that it needs a new build.
 var LAB_BUILD = 15;
 
@@ -858,18 +858,39 @@ function tr069(env) {
         files[p.charAt(0) === '/' ? p : folder + p.replace(/^\.\//, '')] = 1;
       });
     });
-    var names = Object.keys(files);
+    // Seen on an RX2 Pro: its first page goes only to the connection that signed in, and sends this one back to the
+    // sign-in. Its scripts are given to all, and the main one names those of the other pages.
+    var direct = false;
+    if (!Object.keys(files).some(function (x) { return !/login|vendor|b28n|crypto|macro_config/i.test(x); })) {
+      var script = function (path) { var code = get(path); return /^\s*</.test(code) ? '' : code; };
+      var main = script('/js/app.js'), parts = {};
+      (main.match(/\{[^{}]{20,20000}\}\s*\[/g) || []).forEach(function (x) {
+        (x.match(/["']?[\w~-]+["']?:["'][\w~-]+["']/g) || []).forEach(function (y) { parts[y.replace(/^.*:["']|["']$/g, '')] = 1; });
+      });
+      (main.match(/\.e\(["'][\w~-]+["']\)/g) || []).forEach(function (x) { parts[x.replace(/^\.e\(["']|["']\)$/g, '')] = 1; });
+      Lab.log('TR069 TENDA app.js ' + main.length + ' names ' + Object.keys(parts).join(' ').slice(0, 2000));
+      var pages = Object.keys(parts).filter(function (x) { return !/^[0-9a-f]{6,}$/.test(x); });
+      direct = pages.length > 5;
+      // First the names that its first page gave, for when the main script does not tell them.
+      ['app', 'chunk-common', 'system', 'advance', 'status', 'systemBackup', 'tr069', 'cwmp'].concat(pages).forEach(function (x) { files['/js/' + x + '.js'] = 1; });
+    }
+    var names = Object.keys(files), read = 0, told = false;
     // Files named after it come first; of the rest only those that are not libraries.
     names = names.filter(function (x) { return word.test(x); }).concat(names.filter(function (x) { return !word.test(x) && !/vendor|b28n|jquery|echarts|crypto|macro_config/i.test(x); })).slice(0, 40);
     names.forEach(function (path) {
       var code = get(path);
+      if (/^\s*</.test(code)) return;
+      if (code) read++;
       if (!word.test(code)) return;
+      told = true;
       if (around(path, code, word.test(path) ? 10 : 4)) notes.push('ملف ' + path);
       (code.match(/\b\w*(?:tr069|cwmp)\w*(?:Cfg|Info|Status)\b/ig) || []).forEach(function (x) { modules[x] = 1; });
       // How its page asks for the setting and how it sends it.
       (code.match(/(?:modules:\s*["'][\w,]+|\$postModule\(\{\w+)/g) || []).forEach(function (x) { var w = x.replace(/^.*["'{]/, ''); if (word.test(path) || word.test(w)) w.split(',').forEach(function (y) { modules[y] = 1; }); });
     });
-    Lab.log('TR069 TENDA files ' + names.join(' ') + ' | modules ' + Object.keys(modules).join(' '));
+    Lab.log('TR069 TENDA files ' + names.join(' ') + ' | read ' + read + ' | modules ' + Object.keys(modules).join(' '));
+    // Said only when its main script was read and nothing in the others speaks of it.
+    var nowhere = direct && read > 5 && !told ? read : 0;
     Object.keys(modules).filter(function (x) { return !/^(CONFIG|set|get)/.test(x); }).slice(0, 5).forEach(function (m) {
       try { var a = Lab.tenda(m)[m]; if (a) { seen = true; flat(a, ''); } } catch (e) { notes.push(m + ': ' + e.message); }
     });
@@ -895,6 +916,7 @@ function tr069(env) {
   Lab.log('TR069 state ' + lines.join(' | ') + ' || ' + notes.join(' | '));
   if (!seen && dropped) return { ok: false, text: 'انقطع الاتصال بالراوتر أثناء الفحص، فلا أعرف هل TR-069 موجود فيه. لم يتغير شيء. تأكد أن الهاتف على واي فاي الراوتر وجرّب مرة أخرى.\n' + notes.join('\n') };
   if (!seen && !opened && unread.length) return { ok: false, text: 'لم أستطع قراءة صفحات الراوتر، فلا أعرف هل TR-069 موجود فيه. لم يتغير شيء. (' + unread.filter(function (x, i, l) { return l.indexOf(x) === i; }).join('، ').slice(0, 160) + ')' + (notes.length ? '\n' + notes.join('\n') : '') };
+  if (!seen && nowhere) return { ok: true, value: 'قرأت ' + nowhere + ' ملفاً من صفحات هذا الراوتر، ولا يوجد فيها مكان لإعداد TR-069.' + (flag && flag[1] === 'y' ? ' يذكر الراوتر أنه يدعمه، لكن صفحته لا تعرضه.' : '') + ' لم يتغير شيء.\n' + notes.join('\n') };
   if (!seen && flag && flag[1] === 'y') return { ok: true, value: 'الراوتر يذكر أنه يدعم TR-069، لكن لم أجد مكان إعداده في صفحاته. لم يتغير شيء. أرسل تقريره.\n' + notes.join('\n') };
   if (!seen) return { ok: true, value: 'لم أجد TR-069 مفتوحاً في هذا الراوتر. لم يتغير شيء.' + (notes.length ? '\n' + notes.join('\n') : '') };
   var server = Object.keys(state).filter(function (k) { return /url|server|acs/i.test(k) && /^[a-z]+:\/\//i.test(state[k]); })[0];
@@ -1367,6 +1389,8 @@ function onuRemote(env, want) {
   var name = /domainTowanname/.test(body) ? 'wan' + d[2] + '.' + d[4] + '.ppp' + d[6] : /\.domain\b/.test(body) ? line.domain : '';
   function onLine(r) { return r.on === '1' && (!name || r.wan === name); }
   function web(list) { return list.filter(function (r) { return onLine(r) && /HTTP/i.test(r.protocol || ''); }); }
+  // Ways in that are open besides the page itself, which is all that «فتح» opens.
+  function besides(list) { var o = list.filter(function (r) { return onLine(r) && !/HTTP/i.test(r.protocol || ''); }); return o.length ? '\nتنبيه: مفتوح أيضاً على خط المشترك: ' + told(o) + '. إذا لم تكن الشركة تستخدمه، اضغط «إغلاق» ثم «حذف الكل»، وبعدها «فتح».' : ''; }
   function told(list) { return list.map(function (r) { return (r.protocol || '').toUpperCase(); }).filter(function (x, i, a) { return x && a.indexOf(x) === i; }).join('، '); }
   // What the lab opened: the places of its rules, and what was there before a rule that was sent but not read back yet.
   // Codes up to 97 kept one place as it is, and 98 a list.
@@ -1396,7 +1420,7 @@ function onuRemote(env, want) {
     }
     return { ok: true, value: 'الإدارة عن بعد مغلقة، ' + (targets.length ? 'وقرأت ذلك من الجهاز بعد الحفظ.' : 'وكانت كذلك قبل المحاولة.') };
   }
-  if (web(now).some(function (r) { return !r.from; })) return { ok: true, value: 'الإدارة عن بعد مفتوحة لكل العناوين، وكانت كذلك قبل المحاولة.' + kind };
+  if (web(now).some(function (r) { return !r.from; })) return { ok: true, value: 'الإدارة عن بعد مفتوحة لكل العناوين، وكانت كذلك قبل المحاولة.' + kind + besides(now) };
   if (!name) { Lab.log('ONU GetSelectedWan ' + body.slice(0, 800)); return onuNo('لم أعرف كيف يسمّي هذا الجهاز خط الإنترنت في القاعدة، فلم أرسل شيئاً. أرسل تقريره.'); }
   // Read again: the page's token is for its last reading.
   var token = onu.token(onu.page(PATH, true));
@@ -1408,11 +1432,12 @@ function onuRemote(env, want) {
   Lab.keep(KEY, JSON.stringify(mine));
   onu.send('/html/bbsp/wanacl/add.cgi?x=' + BASE + '&RequestFile=html/bbsp/wanacl/wanacl.asp', { 'x.WanName': name, 'x.Enable': '1', 'x.Protocol': 'HTTP', 'x.SrcIPPrefix': '' }, token);
   Lab.sleep(2000);
-  var added = rules(all(true)).filter(function (r) { return before.indexOf(r.domain) < 0; })[0];
+  now = rules(all(true));
+  var added = now.filter(function (r) { return before.indexOf(r.domain) < 0; })[0];
   if (!added) { Lab.keep(KEY, mine.list.length ? JSON.stringify({ list: mine.list }) : null); return onuNo('لم يقبل الجهاز القاعدة. الإدارة عن بعد كما كانت.'); }
   Lab.keep(KEY, JSON.stringify({ list: mine.list.concat([added.domain]) }));
   if (added.on !== '1' || !/HTTP/i.test(added.protocol || '') || added.wan !== name) return onuNo('أضاف الجهاز قاعدة مختلفة عن المطلوب. اضغط «إغلاق» لحذفها.');
-  return { ok: true, value: 'الإدارة عن بعد مفتوحة (HTTP) لكل العناوين، وقرأت ذلك من الجهاز بعد الحفظ.' + kind + '\nدخول هذا الجهاز الثابت معروف، فأغلقها بعد الانتهاء.' };
+  return { ok: true, value: 'الإدارة عن بعد مفتوحة (HTTP) لكل العناوين، وقرأت ذلك من الجهاز بعد الحفظ.' + kind + '\nدخول هذا الجهاز الثابت معروف، فأغلقها بعد الانتهاء.' + besides(now) };
 }
 
 // The address of the line, and the firmware, which comes with every result from then on.
@@ -2764,7 +2789,7 @@ var CODES = [
       function mine(r, mac) { return OURS.test(r.groupName || '') && macs(r).length === 1 && (!mac || macs(r)[0] === mac); }
       function hours(r) { return (r.allowDateList || []).filter(function (x) { return yes(x.accessEn); }).map(function (x) { return String(x.accessTime); }).join('، '); }
       function who(r) { var d = (r.deviceList || [])[0] || {}; return d.hostname || norm(d.mac); }
-      if (!/^(read|try|save|off)$/.test(want || '')) return no('اختر من قسم «وقت الاتصال».' + KEPT);
+      if (!/^(read|try|save|off)$/.test(want || '')) return no('اختر من قسم «وقت الاتصال» (ساعات الإنترنت للجهاز).' + KEPT);
 
       Lab.progress('يقرأ قواعد الوقت');
       var rules = ask(MODULE);
@@ -2906,7 +2931,7 @@ var CODES = [
         });
         if (found) Lab.log('ARCHER TIME page' + readable(found).slice(0, 5000));
       }
-      if (!/^(read|try|save|off|clock)$/.test(want || '')) return no('اختر من قسم «وقت الاتصال».' + KEPT);
+      if (!/^(read|try|save|off|clock)$/.test(want || '')) return no('اختر من قسم «وقت الاتصال» (ساعات الإنترنت للجهاز).' + KEPT);
 
       Lab.progress(want === 'clock' ? 'يقرأ ساعة الراوتر' : 'يقرأ قواعد الوقت');
       var t = table();
